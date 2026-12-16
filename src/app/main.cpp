@@ -1,10 +1,11 @@
 // Iris.exe: the conversion worker started by the Explorer context menu.
 //
-//   Iris.exe convert <format> <image>...
+//   Iris.exe convert <format> <file>...
 //   Iris.exe convert <format> --list <file>   (UTF-16 file, one path per line;
 //                                             deleted after reading)
 //
-// It converts the images, reports failures with a notification and exits.
+// It converts the files, shows a progress window when that takes more than a
+// moment, reports failures with a notification and exits.
 
 #include <windows.h>
 #include <objbase.h>
@@ -16,6 +17,7 @@
 #include "../core/converter.h"
 #include "../core/errors.h"
 #include "notification.h"
+#include "progress_window.h"
 
 namespace {
 
@@ -62,22 +64,26 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
                    iris::Format target) {
     size_t converted = 0;
     size_t alreadyInFormat = 0;
+    size_t canceled = 0;
     std::vector<size_t> failures;
     for (size_t i = 0; i < results.size(); ++i) {
         switch (results[i].outcome) {
             case iris::Outcome::Converted: ++converted; break;
             case iris::Outcome::AlreadyInFormat: ++alreadyInFormat; break;
             case iris::Outcome::Failed: failures.push_back(i); break;
+            case iris::Outcome::Canceled: ++canceled; break;
         }
     }
+    // The user stopped the batch and saw where it was; nothing more to say.
+    if (canceled > 0) return;
 
     const std::wstring label = iris::FormatLabel(target);
     if (failures.empty()) {
         // Success is visible in Explorer itself. Only explain why nothing happened.
         if (converted > 0 || alreadyInFormat == 0) return;
         const std::wstring message = paths.size() == 1
-                                         ? FileName(paths[0]) + L" is already a " + label + L" image."
-                                         : L"All selected images are already " + label + L" images.";
+                                         ? FileName(paths[0]) + L" is already a " + label + L" file."
+                                         : L"All selected files are already " + label + L" files.";
         iris::ShowNotification(L"Nothing to convert", message);
         return;
     }
@@ -89,7 +95,7 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
     }
 
     const std::wstring title = L"Converted " + std::to_wstring(converted) + L" of " +
-                               std::to_wstring(paths.size()) + L" images to " + label;
+                               std::to_wstring(paths.size()) + L" files to " + label;
     std::wstring message;
     for (size_t i = 0; i < failures.size() && i < kMaxListedFailures; ++i) {
         if (!message.empty()) message += L'\n';
@@ -115,10 +121,22 @@ int Run(int argc, wchar_t** argv) {
     }
     if (paths.empty()) return kExitUsage;
 
-    const std::vector<iris::FileResult> results = iris::ConvertFiles(paths, target);
+    iris::ProgressState state;
+    iris::ConvertOptions options;
+    options.cancel = &state.cancel;
+    options.progress = [&state](size_t index, double progress) {
+        state.index = index;
+        state.permille = static_cast<int>(progress * 1000.0);
+    };
+    std::vector<iris::FileResult> results;
+    iris::RunWithProgress(std::wstring(L"Converting to ") + iris::FormatLabel(target), paths, state,
+                          [&] { results = iris::ConvertFiles(paths, target, options); });
+
     ReportResults(paths, results, target);
     for (const iris::FileResult& result : results) {
-        if (result.outcome == iris::Outcome::Failed) return kExitFailures;
+        if (result.outcome == iris::Outcome::Failed || result.outcome == iris::Outcome::Canceled) {
+            return kExitFailures;
+        }
     }
     return kExitSuccess;
 }

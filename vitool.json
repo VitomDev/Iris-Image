@@ -1,10 +1,11 @@
 {
   "appId": "{9B3E5C1A-2F4D-4E8B-A6C7-1D0F3E5B7A92}",
-  "name": "Iris Image",
-  "category": "Images",
+  "name": "Iris Media",
+  "tagline": "Convert images, videos and audio from the right-click menu",
+  "category": "Media",
   "icon": "assets/iris.png",
   "screenshots": [],
-  "installer": "IrisImageSetup.exe",
+  "installer": "Iris*Setup*.exe",
   "exe": "Iris.exe",
   "admin": true
 }

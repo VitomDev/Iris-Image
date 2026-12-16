@@ -1,8 +1,8 @@
-// IrisShell.dll: the "Iris Image — Convert to..." Explorer command.
+// IrisShell.dll: the "Iris Media — Convert to..." Explorer command.
 //
 // This code runs inside explorer.exe, so it does as little as possible: it
 // reads the selected paths and starts Iris.exe, which does the actual work in
-// its own process. No image is ever opened here.
+// its own process. No image, video or audio file is ever opened here.
 //
 // The same COM class serves both menus:
 //  - Windows 11 modern menu: declared in the sparse package manifest.
@@ -27,8 +27,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace {
 
-constexpr wchar_t kMenuTitle[] = L"Iris Image \x2014 Convert to...";
-// Above this many selected items, skip the same-format check to keep the menu fast.
+constexpr wchar_t kMenuTitle[] = L"Iris Media \x2014 Convert to...";
+// Above this many selected items, skip the per-format checks to keep the menu fast.
 constexpr DWORD kMaxItemsToInspect = 512;
 // CreateProcess accepts 32767 characters; longer selections go through a file.
 constexpr size_t kMaxCommandLine = 30000;
@@ -117,23 +117,28 @@ HRESULT LaunchWorker(iris::Format format, const std::vector<std::wstring>& paths
     return S_OK;
 }
 
-// True when every selected file already has the extension of the format.
-bool AllItemsInFormat(IShellItemArray* items, iris::Format format) {
+// True when at least one selected file can be converted to the format: it is
+// the right kind of file (an image, video or audio file, by its extension) and
+// not already in that format. Large selections are not inspected.
+bool AnyItemConvertible(IShellItemArray* items, iris::Format format) {
     DWORD count = 0;
-    if (!items || FAILED(items->GetCount(&count)) || count == 0 || count > kMaxItemsToInspect) return false;
+    if (!items || FAILED(items->GetCount(&count)) || count == 0) return false;
+    if (count > kMaxItemsToInspect) return true;
     for (DWORD i = 0; i < count; ++i) {
         ComPtr<IShellItem> item;
         PWSTR name = nullptr;
         if (FAILED(items->GetItemAt(i, &item)) ||
             FAILED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &name))) {
-            return false;
+            return true;
         }
+        const std::wstring_view extension = iris::PathExtension(name);
         iris::Format itemFormat{};
-        const bool same = iris::FormatFromExtension(iris::PathExtension(name), itemFormat) && itemFormat == format;
+        const bool same = iris::FormatFromExtension(extension, itemFormat) && itemFormat == format;
+        const bool convertible = !same && iris::CanConvert(iris::KindFromExtension(extension), format);
         CoTaskMemFree(name);
-        if (!same) return false;
+        if (convertible) return true;
     }
-    return true;
+    return false;
 }
 
 HRESULT ReturnString(const wchar_t* text, LPWSTR* result) { return SHStrDupW(text, result); }
@@ -158,10 +163,12 @@ public:
         return E_NOTIMPL;
     }
     IFACEMETHODIMP GetState(IShellItemArray* items, BOOL, EXPCMDSTATE* state) override {
-        // Converting a file to its own format would only recompress it. Hide that
-        // entry when the whole selection already uses the format; for mixed
-        // selections Iris.exe skips those files instead.
-        *state = AllItemsInFormat(items, format_) ? ECS_HIDDEN : ECS_ENABLED;
+        // Only formats the selection can become are shown: images see image
+        // formats, videos see MP4, GIF and audio, audio files see audio. Converting
+        // a file to its own format would only recompress it, so that entry is
+        // hidden when the whole selection already uses it; for mixed selections
+        // Iris.exe skips those files instead.
+        *state = AnyItemConvertible(items, format_) ? ECS_ENABLED : ECS_HIDDEN;
         return S_OK;
     }
     IFACEMETHODIMP Invoke(IShellItemArray* items, IBindCtx*) override try {

@@ -1,5 +1,5 @@
 # Builds Iris: libwebp, Iris.exe, IrisShell.dll, the tests, the sparse package
-# and the IrisImageSetup.exe installer.
+# and the IrisMediaSetup.exe installer.
 #
 #   .\build.ps1                 Build everything and run the tests.
 #   .\build.ps1 -SkipTests      Build without running the tests.
@@ -89,11 +89,12 @@ $coreObjects = Build-Objects 'core' $coreSources ($cppFlags + $include)
 $coreLib = Join-Path $out 'iriscore.lib'
 Invoke-Tool lib.exe /nologo /LTCG "/OUT:$coreLib" @coreObjects
 
-$systemLibs = @('windowscodecs.lib', 'ole32.lib', 'shell32.lib', 'shlwapi.lib', 'user32.lib', 'propsys.lib')
+$systemLibs = @('windowscodecs.lib', 'ole32.lib', 'oleaut32.lib', 'shell32.lib', 'shlwapi.lib', 'user32.lib', 'propsys.lib',
+                'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib', 'mf.lib')
 
 $appObjects = Build-Objects 'app' (Get-ChildItem (Join-Path $root 'src\app') -Filter *.cpp | ForEach-Object FullName) ($cppFlags + $include)
 Invoke-Tool rc.exe /nologo "/fo$out\Iris.res" (Join-Path $root 'src\app\Iris.rc')
-Invoke-Tool link.exe @linkFlags /SUBSYSTEM:WINDOWS "/OUT:$out\Iris.exe" @appObjects "$out\Iris.res" $coreLib $webpLib @systemLibs
+Invoke-Tool link.exe @linkFlags /SUBSYSTEM:WINDOWS "/OUT:$out\Iris.exe" @appObjects "$out\Iris.res" $coreLib $webpLib @systemLibs comctl32.lib dwmapi.lib gdi32.lib advapi32.lib
 
 $shellObjects = Build-Objects 'shell' @((Join-Path $root 'src\shell\shell_extension.cpp'), (Join-Path $root 'src\core\formats.cpp')) ($cppFlags + $include)
 Invoke-Tool rc.exe /nologo "/fo$out\IrisShell.res" (Join-Path $root 'src\shell\IrisShell.rc')
@@ -118,5 +119,5 @@ if (-not $SkipInstaller) {
     if (-not $iscc) { throw 'Inno Setup 6 was not found.' }
     New-Item -ItemType Directory -Force $dist | Out-Null
     Invoke-Tool $iscc /Q "/DBuildDir=$out" "/O$dist" (Join-Path $root 'installer\Iris.iss')
-    Write-Host "Installer: $dist\IrisImageSetup.exe"
+    Write-Host "Installer: $dist\IrisMediaSetup.exe"
 }

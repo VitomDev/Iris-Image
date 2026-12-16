@@ -1,6 +1,6 @@
 # Third-party notices
 
-Iris Image includes the following third-party software.
+Iris Media includes the following third-party software.
 
 ## libwebp 1.6.0
 

@@ -1,0 +1,756 @@
+// Video and audio conversion with Media Foundation, which is part of Windows:
+// the Source Reader decodes (and scales video when needed), the Sink Writer
+// encodes H.264, AAC and MP3 into MP4, M4A and MP3 files. WAV files are
+// written here from 16-bit PCM, and GIFs from video frames through WIC.
+
+#include "media.h"
+
+#include <strmif.h>
+#include <codecapi.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include "errors.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace iris {
+namespace {
+
+constexpr DWORD kNoStream = std::numeric_limits<DWORD>::max();
+constexpr LONGLONG kSecond = 10000000;  // Media Foundation counts in 100 ns units.
+// H.264 level 5.1 frame size limit: anything larger is scaled down to fit.
+constexpr double kMaxVideoPixels = 4096.0 * 2304.0;
+constexpr double kMaxVideoSide = 4096.0;
+// A little slack so a clip that is "one minute" by its label still qualifies.
+constexpr LONGLONG kGifDurationSlack = kSecond / 2;
+
+class MediaFoundation {
+public:
+    MediaFoundation() : hr_(MFStartup(MF_VERSION, MFSTARTUP_LITE)) {}
+    ~MediaFoundation() {
+        if (SUCCEEDED(hr_)) MFShutdown();
+    }
+    MediaFoundation(const MediaFoundation&) = delete;
+    MediaFoundation& operator=(const MediaFoundation&) = delete;
+    HRESULT hr() const { return hr_; }
+
+private:
+    HRESULT hr_;
+};
+
+struct Source {
+    ComPtr<IMFSourceReader> reader;
+    LONGLONG duration = 0;  // 0 when unknown.
+
+    DWORD videoStream = kNoStream;
+    // Frame size as shown, after the rotation stored in the file (phones record
+    // sideways and upside down and only note how to turn the picture). The
+    // reader's video processor turns every frame upright, so the converted
+    // file needs no rotation of its own and plays right everywhere.
+    UINT32 width = 0;
+    UINT32 height = 0;
+    UINT32 rateNumerator = 30;
+    UINT32 rateDenominator = 1;
+    UINT32 aspectNumerator = 1;  // Pixel aspect ratio.
+    UINT32 aspectDenominator = 1;
+
+    DWORD audioStream = kNoStream;
+    UINT32 sampleRate = 0;
+    UINT32 channels = 0;
+};
+
+HRESULT OpenSource(const std::wstring& path, Source& source) {
+    ComPtr<IMFAttributes> attributes;
+    HRESULT hr = MFCreateAttributes(&attributes, 1);
+    // Lets the reader convert, deinterlace and scale video to the type asked for.
+    if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromURL(path.c_str(), attributes.Get(), &source.reader);
+    if (FAILED(hr)) return hr;
+
+    PROPVARIANT duration;
+    PropVariantInit(&duration);
+    if (SUCCEEDED(source.reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+                                                          MF_PD_DURATION, &duration)) &&
+        duration.vt == VT_UI8) {
+        source.duration = static_cast<LONGLONG>(duration.uhVal.QuadPart);
+    }
+    PropVariantClear(&duration);
+
+    for (DWORD stream = 0;; ++stream) {
+        ComPtr<IMFMediaType> type;
+        hr = source.reader->GetNativeMediaType(stream, 0, &type);
+        if (hr == MF_E_INVALIDSTREAMNUMBER) break;
+        if (FAILED(hr)) continue;  // A stream Windows cannot describe is simply not used.
+        GUID major{};
+        if (FAILED(type->GetGUID(MF_MT_MAJOR_TYPE, &major))) continue;
+
+        if (major == MFMediaType_Video && source.videoStream == kNoStream) {
+            UINT32 width = 0;
+            UINT32 height = 0;
+            if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height)) || width < 2 ||
+                height < 2) {
+                continue;
+            }
+            source.videoStream = stream;
+            const UINT32 rotation = MFGetAttributeUINT32(type.Get(), MF_MT_VIDEO_ROTATION, 0) % 360;
+            const bool sideways = rotation == 90 || rotation == 270;
+            source.width = sideways ? height : width;
+            source.height = sideways ? width : height;
+            UINT32 numerator = 0;
+            UINT32 denominator = 0;
+            if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) &&
+                numerator > 0 && denominator > 0 && numerator / denominator <= 240) {
+                source.rateNumerator = numerator;
+                source.rateDenominator = denominator;
+            }
+            if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, &numerator, &denominator)) &&
+                numerator > 0 && denominator > 0) {
+                source.aspectNumerator = sideways ? denominator : numerator;
+                source.aspectDenominator = sideways ? numerator : denominator;
+            }
+        } else if (major == MFMediaType_Audio && source.audioStream == kNoStream) {
+            source.audioStream = stream;
+            source.sampleRate = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+            source.channels = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_NUM_CHANNELS, 2);
+            if (source.sampleRate < 8000 || source.sampleRate > 192000) source.sampleRate = 48000;
+            if (source.channels == 0) source.channels = 2;
+        }
+    }
+    return source.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+}
+
+UINT32 EvenAtLeastTwo(double value) {
+    const UINT32 rounded = static_cast<UINT32>(value) & ~1u;
+    return std::max(2u, rounded);
+}
+
+// Scales a frame size down (never up) so it fits the given limits.
+void FitSize(UINT32& width, UINT32& height, double maxPixels, double maxSide) {
+    double scale = 1.0;
+    const double pixels = static_cast<double>(width) * height;
+    if (pixels > maxPixels) scale = std::sqrt(maxPixels / pixels);
+    scale = std::min(scale, maxSide / std::max(width, height));
+    width = EvenAtLeastTwo(width * scale);
+    height = EvenAtLeastTwo(height * scale);
+}
+
+HRESULT SetReaderVideoType(const Source& source, const GUID& subtype, UINT32 width, UINT32 height,
+                           UINT32 aspectNumerator, UINT32 aspectDenominator) {
+    ComPtr<IMFMediaType> type;
+    HRESULT hr = MFCreateMediaType(&type);
+    if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, subtype);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height);
+    if (SUCCEEDED(hr)) {
+        hr = MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, source.rateNumerator, source.rateDenominator);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, aspectNumerator, aspectDenominator);
+    }
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_VIDEO_ROTATION, MFVideoRotationFormat_0);  // Upright.
+    if (SUCCEEDED(hr)) hr = source.reader->SetStreamSelection(source.videoStream, TRUE);
+    if (SUCCEEDED(hr)) hr = source.reader->SetCurrentMediaType(source.videoStream, nullptr, type.Get());
+    return hr;
+}
+
+HRESULT SetReaderPcmType(const Source& source, UINT32 sampleRate, UINT32 channels) {
+    ComPtr<IMFMediaType> type;
+    HRESULT hr = MFCreateMediaType(&type);
+    if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sampleRate * channels * 2);
+    if (SUCCEEDED(hr)) hr = type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+    if (SUCCEEDED(hr)) hr = source.reader->SetStreamSelection(source.audioStream, TRUE);
+    if (SUCCEEDED(hr)) hr = source.reader->SetCurrentMediaType(source.audioStream, nullptr, type.Get());
+    return hr;
+}
+
+// Picks the encoder output type with the given rate and channels whose bitrate
+// is closest to kAudioBytesPerSecond.
+HRESULT FindEncodedAudioType(const GUID& subtype, UINT32 sampleRate, UINT32 channels,
+                             ComPtr<IMFMediaType>& result) {
+    ComPtr<IMFCollection> types;
+    HRESULT hr = MFTranscodeGetAudioOutputAvailableTypes(subtype, MFT_ENUM_FLAG_ALL & ~MFT_ENUM_FLAG_FIELDOFUSE,
+                                                         nullptr, &types);
+    DWORD count = 0;
+    if (SUCCEEDED(hr)) hr = types->GetElementCount(&count);
+    if (FAILED(hr)) return hr;
+
+    UINT32 bestDistance = std::numeric_limits<UINT32>::max();
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IUnknown> element;
+        ComPtr<IMFMediaType> type;
+        if (FAILED(types->GetElement(i, &element)) || FAILED(element.As(&type))) continue;
+        if (MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) != sampleRate ||
+            MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0) != channels) {
+            continue;
+        }
+        const UINT32 bytes = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0);
+        const UINT32 distance = bytes > kAudioBytesPerSecond ? bytes - kAudioBytesPerSecond
+                                                             : kAudioBytesPerSecond - bytes;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            result = type;
+        }
+    }
+    return result ? S_OK : MF_E_INVALIDMEDIATYPE;
+}
+
+HRESULT CurrentType(const Source& source, DWORD stream, ComPtr<IMFMediaType>& type) {
+    return source.reader->GetCurrentMediaType(stream, &type);
+}
+
+// --- MP4, M4A and MP3 --------------------------------------------------------
+
+struct WriterPlan {
+    GUID container = GUID_NULL;
+    bool video = false;
+    GUID audioSubtype = GUID_NULL;  // GUID_NULL: no audio.
+};
+
+UINT32 VideoBitrate(UINT32 width, UINT32 height, UINT32 rateNumerator, UINT32 rateDenominator) {
+    const double framesPerSecond = static_cast<double>(rateNumerator) / rateDenominator;
+    // About 7.5 Mbps for 1080p at 30 frames per second.
+    const double bits = static_cast<double>(width) * height * framesPerSecond * 0.12;
+    return static_cast<UINT32>(std::clamp(bits, 1.5e6, 50e6));
+}
+
+HRESULT AddVideoStream(const Source& source, IMFSinkWriter* writer, DWORD& index) {
+    UINT32 width = source.width;
+    UINT32 height = source.height;
+    FitSize(width, height, kMaxVideoPixels, kMaxVideoSide);
+    HRESULT hr = SetReaderVideoType(source, MFVideoFormat_NV12, width, height, source.aspectNumerator,
+                                    source.aspectDenominator);
+    ComPtr<IMFMediaType> input;
+    ComPtr<IMFMediaType> output;
+    if (SUCCEEDED(hr)) hr = CurrentType(source, source.videoStream, input);
+    if (SUCCEEDED(hr)) hr = MFCreateMediaType(&output);
+    if (SUCCEEDED(hr)) hr = output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    if (SUCCEEDED(hr)) {
+        hr = output->SetUINT32(MF_MT_AVG_BITRATE, VideoBitrate(width, height, source.rateNumerator,
+                                                               source.rateDenominator));
+    }
+    if (SUCCEEDED(hr)) hr = output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width, height);
+    if (SUCCEEDED(hr)) {
+        hr = MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, source.rateNumerator, source.rateDenominator);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, source.aspectNumerator,
+                                 source.aspectDenominator);
+    }
+    if (SUCCEEDED(hr)) hr = output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    if (SUCCEEDED(hr)) hr = writer->AddStream(output.Get(), &index);
+    if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(index, input.Get(), nullptr);
+    if (FAILED(hr)) return hr;
+
+    // Variable bitrate around the target looks better than the default constant
+    // bitrate. Encoders that do not support it keep their default.
+    ComPtr<ICodecAPI> codec;
+    if (SUCCEEDED(writer->GetServiceForStream(index, GUID_NULL, IID_PPV_ARGS(&codec)))) {
+        VARIANT value;
+        VariantInit(&value);
+        value.vt = VT_UI4;
+        value.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+        codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &value);
+    }
+    return S_OK;
+}
+
+HRESULT AddAudioStream(const Source& source, const GUID& subtype, IMFSinkWriter* writer, DWORD& index) {
+    // AAC and MP3 encoders take 44.1 or 48 kHz, mono or stereo.
+    const UINT32 sampleRate = source.sampleRate == 44100 ? 44100 : 48000;
+    const UINT32 channels = source.channels >= 2 ? 2 : 1;
+    ComPtr<IMFMediaType> output;
+    ComPtr<IMFMediaType> input;
+    HRESULT hr = FindEncodedAudioType(subtype, sampleRate, channels, output);
+    if (SUCCEEDED(hr)) hr = SetReaderPcmType(source, sampleRate, channels);
+    if (SUCCEEDED(hr)) hr = CurrentType(source, source.audioStream, input);
+    if (SUCCEEDED(hr)) hr = writer->AddStream(output.Get(), &index);
+    if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(index, input.Get(), nullptr);
+    return hr;
+}
+
+HRESULT CreateWriter(IStream* output, const WriterPlan& plan, bool hardware, ComPtr<IMFSinkWriter>& writer) {
+    ComPtr<IMFByteStream> byteStream;
+    ComPtr<IMFAttributes> attributes;
+    HRESULT hr = MFCreateMFByteStreamOnStream(output, &byteStream);
+    if (SUCCEEDED(hr)) hr = MFCreateAttributes(&attributes, 3);
+    if (SUCCEEDED(hr)) hr = attributes->SetGUID(MF_TRANSCODE_CONTAINERTYPE, plan.container);
+    if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware);
+    if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromURL(nullptr, byteStream.Get(), attributes.Get(), &writer);
+    return hr;
+}
+
+// Media Foundation can return early samples with negative times (encoder
+// priming); the file starts at the first sample.
+struct Clock {
+    bool started = false;
+    LONGLONG offset = 0;
+
+    LONGLONG Adjust(LONGLONG time) {
+        if (!started) {
+            started = true;
+            offset = time < 0 ? -time : 0;
+        }
+        return std::max<LONGLONG>(0, time + offset);
+    }
+};
+
+void ReportTime(const Source& source, const MediaProgress& progress, LONGLONG time) {
+    if (source.duration > 0) progress.Report(std::clamp(static_cast<double>(time) / source.duration, 0.0, 1.0));
+}
+
+HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool hardware,
+                  const MediaProgress& progress) {
+    ComPtr<IMFSinkWriter> writer;
+    HRESULT hr = CreateWriter(output, plan, hardware, writer);
+    DWORD videoOut = kNoStream;
+    DWORD audioOut = kNoStream;
+    if (SUCCEEDED(hr) && plan.video) hr = AddVideoStream(source, writer.Get(), videoOut);
+    if (SUCCEEDED(hr) && plan.audioSubtype != GUID_NULL) {
+        hr = AddAudioStream(source, plan.audioSubtype, writer.Get(), audioOut);
+    }
+    if (SUCCEEDED(hr)) hr = writer->BeginWriting();
+    if (FAILED(hr)) return hr;
+
+    bool videoDone = videoOut == kNoStream;
+    bool audioDone = audioOut == kNoStream;
+    Clock clock;
+    while (!videoDone || !audioDone) {
+        if (progress.Canceled()) return kErrorCanceled;
+        DWORD stream = 0;
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        ComPtr<IMFSample> sample;
+        hr = source.reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), 0, &stream, &flags,
+                                       &time, &sample);
+        if (FAILED(hr)) return hr;
+        if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
+
+        const bool isVideo = stream == source.videoStream;
+        const DWORD out = isVideo ? videoOut : audioOut;
+        if (out == kNoStream) continue;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) (isVideo ? videoDone : audioDone) = true;
+        if (flags & MF_SOURCE_READERF_STREAMTICK) {
+            hr = writer->SendStreamTick(out, clock.Adjust(time));
+            if (FAILED(hr)) return hr;
+        }
+        if (!sample) continue;
+        hr = sample->SetSampleTime(clock.Adjust(time));
+        if (SUCCEEDED(hr)) hr = writer->WriteSample(out, sample.Get());
+        if (FAILED(hr)) return hr;
+        ReportTime(source, progress, time);
+    }
+    return writer->Finalize();
+}
+
+HRESULT ResetStream(IStream* stream) {
+    LARGE_INTEGER zero{};
+    HRESULT hr = stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (SUCCEEDED(hr)) hr = stream->SetSize(ULARGE_INTEGER{});
+    return hr;
+}
+
+// --- WAV -------------------------------------------------------------------
+
+HRESULT WriteBytes(IStream* output, const void* data, ULONG size) {
+    ULONG written = 0;
+    const HRESULT hr = output->Write(data, size, &written);
+    if (FAILED(hr)) return hr;
+    return written == size ? S_OK : STG_E_MEDIUMFULL;
+}
+
+HRESULT WriteWavHeader(IStream* output, UINT32 sampleRate, UINT16 channels, UINT32 dataSize) {
+    struct Header {
+        char riff[4];
+        UINT32 riffSize;
+        char wave[4];
+        char fmt[4];
+        UINT32 fmtSize;
+        UINT16 formatTag;
+        UINT16 channels;
+        UINT32 sampleRate;
+        UINT32 bytesPerSecond;
+        UINT16 blockAlign;
+        UINT16 bitsPerSample;
+        char data[4];
+        UINT32 dataSize;
+    };
+    static_assert(sizeof(Header) == 44);
+    Header header{};
+    std::memcpy(header.riff, "RIFF", 4);
+    header.riffSize = dataSize + sizeof(Header) - 8;
+    std::memcpy(header.wave, "WAVE", 4);
+    std::memcpy(header.fmt, "fmt ", 4);
+    header.fmtSize = 16;
+    header.formatTag = 1;  // PCM
+    header.channels = channels;
+    header.sampleRate = sampleRate;
+    header.blockAlign = static_cast<UINT16>(channels * 2);
+    header.bytesPerSecond = sampleRate * header.blockAlign;
+    header.bitsPerSample = 16;
+    std::memcpy(header.data, "data", 4);
+    header.dataSize = dataSize;
+
+    LARGE_INTEGER zero{};
+    HRESULT hr = output->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (SUCCEEDED(hr)) hr = WriteBytes(output, &header, sizeof(header));
+    return hr;
+}
+
+HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progress) {
+    const UINT16 channels = source.channels >= 2 ? 2 : 1;
+    HRESULT hr = SetReaderPcmType(source, source.sampleRate, channels);
+    ComPtr<IMFMediaType> type;
+    if (SUCCEEDED(hr)) hr = CurrentType(source, source.audioStream, type);
+    if (FAILED(hr)) return hr;
+    const UINT32 sampleRate = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, source.sampleRate);
+
+    // The sizes are filled in once the data is complete.
+    hr = WriteWavHeader(output, sampleRate, channels, 0);
+    if (FAILED(hr)) return hr;
+    constexpr uint64_t kMaxData = 0xFFFFFFFFull - 44;
+    uint64_t dataSize = 0;
+    for (;;) {
+        if (progress.Canceled()) return kErrorCanceled;
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        ComPtr<IMFSample> sample;
+        hr = source.reader->ReadSample(source.audioStream, 0, nullptr, &flags, &time, &sample);
+        if (FAILED(hr)) return hr;
+        if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
+        if (sample) {
+            ComPtr<IMFMediaBuffer> buffer;
+            BYTE* data = nullptr;
+            DWORD length = 0;
+            hr = sample->ConvertToContiguousBuffer(&buffer);
+            if (SUCCEEDED(hr)) hr = buffer->Lock(&data, nullptr, &length);
+            if (FAILED(hr)) return hr;
+            if (dataSize + length > kMaxData) {
+                buffer->Unlock();
+                return kErrorTooLargeForWav;
+            }
+            hr = WriteBytes(output, data, length);
+            buffer->Unlock();
+            if (FAILED(hr)) return hr;
+            dataSize += length;
+            ReportTime(source, progress, time);
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    // A data chunk must have an even size; 16-bit samples always do.
+    return WriteWavHeader(output, sampleRate, channels, static_cast<UINT32>(dataSize));
+}
+
+// --- GIF -------------------------------------------------------------------
+
+HRESULT SetMetadata(IWICMetadataQueryWriter* writer, const wchar_t* name, PROPVARIANT& value) {
+    return writer->SetMetadataByName(name, &value);
+}
+
+HRESULT SetUInt16(IWICMetadataQueryWriter* writer, const wchar_t* name, USHORT number) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    value.vt = VT_UI2;
+    value.uiVal = number;
+    return SetMetadata(writer, name, value);
+}
+
+HRESULT SetBytes(IWICMetadataQueryWriter* writer, const wchar_t* name, const void* bytes, ULONG size) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    value.vt = VT_UI1 | VT_VECTOR;
+    value.caub.cElems = size;
+    value.caub.pElems = static_cast<UCHAR*>(const_cast<void*>(bytes));
+    return SetMetadata(writer, name, value);
+}
+
+class GifWriter {
+public:
+    HRESULT Begin(IWICImagingFactory* factory, IStream* output, UINT width, UINT height) {
+        factory_ = factory;
+        HRESULT hr = factory->CreateEncoder(GUID_ContainerFormatGif, nullptr, &encoder_);
+        if (SUCCEEDED(hr)) hr = encoder_->Initialize(output, WICBitmapEncoderNoCache);
+        ComPtr<IWICMetadataQueryWriter> metadata;
+        if (SUCCEEDED(hr)) hr = encoder_->GetMetadataQueryWriter(&metadata);
+        // The NETSCAPE2.0 extension with a loop count of 0 makes the GIF loop forever.
+        static constexpr char kApplication[] = "NETSCAPE2.0";
+        static constexpr BYTE kLoopForever[] = {3, 1, 0, 0};
+        if (SUCCEEDED(hr)) hr = SetBytes(metadata.Get(), L"/appext/Application", kApplication, 11);
+        if (SUCCEEDED(hr)) hr = SetBytes(metadata.Get(), L"/appext/Data", kLoopForever, sizeof(kLoopForever));
+        if (SUCCEEDED(hr)) hr = SetUInt16(metadata.Get(), L"/logscrdesc/Width", static_cast<USHORT>(width));
+        if (SUCCEEDED(hr)) hr = SetUInt16(metadata.Get(), L"/logscrdesc/Height", static_cast<USHORT>(height));
+        return hr;
+    }
+
+    // delay is in hundredths of a second.
+    HRESULT AddFrame(IWICBitmap* bitmap, USHORT delay) {
+        UINT width = 0;
+        UINT height = 0;
+        ComPtr<IWICPalette> palette;
+        ComPtr<IWICFormatConverter> indexed;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IWICMetadataQueryWriter> metadata;
+        HRESULT hr = bitmap->GetSize(&width, &height);
+        if (SUCCEEDED(hr)) hr = factory_->CreatePalette(&palette);
+        if (SUCCEEDED(hr)) hr = palette->InitializeFromBitmap(bitmap, 256, FALSE);
+        if (SUCCEEDED(hr)) hr = factory_->CreateFormatConverter(&indexed);
+        if (SUCCEEDED(hr)) {
+            hr = indexed->Initialize(bitmap, GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeErrorDiffusion,
+                                     palette.Get(), 0.0, WICBitmapPaletteTypeCustom);
+        }
+        if (SUCCEEDED(hr)) hr = encoder_->CreateNewFrame(&frame, nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+        if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
+        WICPixelFormatGUID format = GUID_WICPixelFormat8bppIndexed;
+        if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+        if (SUCCEEDED(hr)) hr = frame->SetPalette(palette.Get());
+        if (SUCCEEDED(hr)) hr = frame->GetMetadataQueryWriter(&metadata);
+        if (SUCCEEDED(hr)) hr = SetUInt16(metadata.Get(), L"/grctlext/Delay", delay);
+        if (SUCCEEDED(hr)) hr = frame->WriteSource(indexed.Get(), nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Commit();
+        if (SUCCEEDED(hr)) ++frames_;
+        return hr;
+    }
+
+    HRESULT End() { return frames_ > 0 ? encoder_->Commit() : kErrorNoVideo; }
+
+private:
+    IWICImagingFactory* factory_ = nullptr;
+    ComPtr<IWICBitmapEncoder> encoder_;
+    UINT frames_ = 0;
+};
+
+// Copies a decoded RGB32 frame into a WIC bitmap.
+HRESULT FrameToBitmap(IWICImagingFactory* factory, IMFSample* sample, UINT width, UINT height, LONG defaultStride,
+                      ComPtr<IWICBitmap>& result) {
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+    if (FAILED(hr)) return hr;
+
+    BYTE* scan0 = nullptr;
+    LONG pitch = 0;
+    BYTE* data = nullptr;
+    DWORD length = 0;
+    ComPtr<IMF2DBuffer> buffer2d;
+    const bool locked2d = SUCCEEDED(buffer.As(&buffer2d)) && SUCCEEDED(buffer2d->Lock2D(&scan0, &pitch));
+    if (!locked2d) {
+        hr = buffer->Lock(&data, nullptr, &length);
+        if (FAILED(hr)) return hr;
+        pitch = defaultStride;
+        const uint64_t needed = static_cast<uint64_t>(std::abs(pitch)) * height;
+        if (std::abs(pitch) < static_cast<LONG>(width * 4) || length < needed) {
+            buffer->Unlock();
+            return MF_E_INVALIDMEDIATYPE;
+        }
+        scan0 = pitch < 0 ? data + static_cast<size_t>(-pitch) * (height - 1) : data;
+    }
+
+    ComPtr<IWICBitmap> bitmap;
+    hr = factory->CreateBitmap(width, height, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &bitmap);
+    ComPtr<IWICBitmapLock> lock;
+    WICRect all{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
+    if (SUCCEEDED(hr)) hr = bitmap->Lock(&all, WICBitmapLockWrite, &lock);
+    UINT stride = 0;
+    UINT size = 0;
+    BYTE* pixels = nullptr;
+    if (SUCCEEDED(hr)) hr = lock->GetStride(&stride);
+    if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&size, &pixels);
+    if (SUCCEEDED(hr)) {
+        for (UINT y = 0; y < height; ++y) {
+            std::memcpy(pixels + static_cast<size_t>(y) * stride, scan0 + static_cast<ptrdiff_t>(y) * pitch,
+                        static_cast<size_t>(width) * 4);
+        }
+    }
+    lock.Reset();
+    if (locked2d) {
+        buffer2d->Unlock2D();
+    } else {
+        buffer->Unlock();
+    }
+    if (SUCCEEDED(hr)) result = bitmap;
+    return hr;
+}
+
+// True when two frames of the same size look the same. Video compression
+// changes still pictures a little from frame to frame, which a GIF's 256
+// colors could not show anyway.
+bool SameFrame(IWICBitmap* a, IWICBitmap* b) {
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(a->GetSize(&width, &height))) return false;
+    const WICRect all{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
+    ComPtr<IWICBitmapLock> lockA;
+    ComPtr<IWICBitmapLock> lockB;
+    UINT strideA = 0;
+    UINT strideB = 0;
+    UINT sizeA = 0;
+    UINT sizeB = 0;
+    BYTE* pixelsA = nullptr;
+    BYTE* pixelsB = nullptr;
+    if (FAILED(a->Lock(&all, WICBitmapLockRead, &lockA)) || FAILED(b->Lock(&all, WICBitmapLockRead, &lockB)) ||
+        FAILED(lockA->GetStride(&strideA)) || FAILED(lockB->GetStride(&strideB)) ||
+        FAILED(lockA->GetDataPointer(&sizeA, &pixelsA)) || FAILED(lockB->GetDataPointer(&sizeB, &pixelsB))) {
+        return false;
+    }
+    constexpr int kTolerance = 6;
+    for (UINT y = 0; y < height; ++y) {
+        const BYTE* rowA = pixelsA + static_cast<size_t>(y) * strideA;
+        const BYTE* rowB = pixelsB + static_cast<size_t>(y) * strideB;
+        for (UINT x = 0; x < width * 4; ++x) {
+            if (std::abs(rowA[x] - rowB[x]) > kTolerance) return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* output,
+                     const MediaProgress& progress) {
+    MediaFoundation mediaFoundation;
+    if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
+    Source source;
+    HRESULT hr = OpenSource(sourcePath, source);
+    if (FAILED(hr)) return hr;
+
+    WriterPlan plan;
+    switch (target) {
+        case Format::Mp4:
+            if (source.videoStream == kNoStream) return kErrorNoVideo;
+            plan.container = MFTranscodeContainerType_MPEG4;
+            plan.video = true;
+            if (source.audioStream != kNoStream) plan.audioSubtype = MFAudioFormat_AAC;
+            break;
+        case Format::M4a:
+            plan.container = MFTranscodeContainerType_MPEG4;
+            plan.audioSubtype = MFAudioFormat_AAC;
+            break;
+        case Format::Mp3:
+            plan.container = MFTranscodeContainerType_MP3;
+            plan.audioSubtype = MFAudioFormat_MP3;
+            break;
+        case Format::Wav:
+            if (source.audioStream == kNoStream) return kErrorNoAudio;
+            return ConvertToWav(source, output, progress);
+        default:
+            return kErrorWrongKind;
+    }
+    if (plan.audioSubtype != GUID_NULL && source.audioStream == kNoStream) return kErrorNoAudio;
+
+    // Hardware encoders are much faster, but a few fail on some inputs; then
+    // the conversion starts over with the encoders built into Windows.
+    hr = Transcode(source, plan, output, true, progress);
+    if (FAILED(hr) && hr != kErrorCanceled && plan.video) {
+        progress.Report(0.0);
+        Source retry;
+        hr = ResetStream(output);
+        if (SUCCEEDED(hr)) hr = OpenSource(sourcePath, retry);
+        if (SUCCEEDED(hr)) hr = Transcode(retry, plan, output, false, progress);
+    }
+    return hr;
+}
+
+HRESULT ConvertVideoToGif(IWICImagingFactory* factory, const std::wstring& sourcePath, IStream* output,
+                          const MediaProgress& progress) {
+    MediaFoundation mediaFoundation;
+    if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
+    Source source;
+    HRESULT hr = OpenSource(sourcePath, source);
+    if (FAILED(hr)) return hr;
+    if (source.videoStream == kNoStream) return kErrorNoVideo;
+    if (source.duration > kGifMaxDuration + kGifDurationSlack) return kErrorTooLongForGif;
+
+    // Frames are decoded straight at the GIF size, with square pixels.
+    UINT32 width = static_cast<UINT32>(static_cast<double>(source.width) * source.aspectNumerator /
+                                       source.aspectDenominator);
+    UINT32 height = source.height;
+    FitSize(width, height, kMaxVideoPixels, kGifMaxSide);
+    hr = SetReaderVideoType(source, MFVideoFormat_RGB32, width, height, 1, 1);
+    ComPtr<IMFMediaType> type;
+    if (SUCCEEDED(hr)) hr = CurrentType(source, source.videoStream, type);
+    if (SUCCEEDED(hr)) hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+    if (FAILED(hr)) return hr;
+    const LONG defaultStride =
+        static_cast<LONG>(MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, width * 4));
+
+    GifWriter gif;
+    hr = gif.Begin(factory, output, width, height);
+    if (FAILED(hr)) return hr;
+
+    // Each output frame shows the latest video frame at its time. A video frame
+    // that lasts several output frames, or that repeats the previous one (a still
+    // screen recording, a pause), is written once with a longer delay.
+    constexpr LONGLONG kFrameTime = kSecond / kGifFramesPerSecond;
+    constexpr USHORT kFrameDelay = 100 / kGifFramesPerSecond;
+    ComPtr<IWICBitmap> pending;
+    USHORT pendingFrames = 0;
+    LONGLONG nextFrameTime = 0;
+    LONGLONG start = -1;
+    LONGLONG end = 0;  // When the pending frame stops showing.
+    for (;;) {
+        if (progress.Canceled()) return kErrorCanceled;
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        ComPtr<IMFSample> sample;
+        hr = source.reader->ReadSample(source.videoStream, 0, nullptr, &flags, &time, &sample);
+        if (FAILED(hr)) return hr;
+        if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
+        if (sample) {
+            if (start < 0) start = time;
+            const LONGLONG relative = time - start;
+            if (relative >= kGifMaxDuration + kGifDurationSlack) return kErrorTooLongForGif;
+
+            // Output frames before this one keep showing the pending frame.
+            while (nextFrameTime < relative) {
+                if (pending) ++pendingFrames;
+                nextFrameTime += kFrameTime;
+            }
+            LONGLONG frameDuration = 0;
+            if (FAILED(sample->GetSampleDuration(&frameDuration)) || frameDuration <= 0) {
+                frameDuration = kSecond * source.rateDenominator / source.rateNumerator;
+            }
+            end = relative + frameDuration;
+            ComPtr<IWICBitmap> frame;
+            hr = FrameToBitmap(factory, sample.Get(), width, height, defaultStride, frame);
+            if (FAILED(hr)) return hr;
+            if (!pending || !SameFrame(pending.Get(), frame.Get())) {
+                if (pending && pendingFrames > 0) {
+                    hr = gif.AddFrame(pending.Get(), static_cast<USHORT>(pendingFrames * kFrameDelay));
+                    if (FAILED(hr)) return hr;
+                }
+                pending = frame;
+                pendingFrames = 0;
+            }
+            ReportTime(source, progress, time);
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    if (pending) {
+        for (; nextFrameTime < end; nextFrameTime += kFrameTime) ++pendingFrames;
+        hr = gif.AddFrame(pending.Get(), static_cast<USHORT>(std::max<USHORT>(pendingFrames, 1) * kFrameDelay));
+        if (FAILED(hr)) return hr;
+    }
+    return gif.End();
+}
+
+}  // namespace iris

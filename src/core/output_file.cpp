@@ -56,9 +56,10 @@ HRESULT OutputFile::Create(std::wstring_view sourcePath, Microsoft::WRL::ComPtr<
     tempPath_.assign(sourcePath.substr(0, FileNameStart(sourcePath)));
     tempPath_ += L".iris-" + RandomToken() + L".tmp";
 
+    // Read access too: the MP4 writer reads back what it wrote to finish the file.
     // STGM_FAILIFTHERE maps to CREATE_NEW, so an existing file is never touched.
     const HRESULT hr = SHCreateStreamOnFileEx(
-        ToApiPath(tempPath_).c_str(), STGM_WRITE | STGM_SHARE_EXCLUSIVE | STGM_FAILIFTHERE,
+        ToApiPath(tempPath_).c_str(), STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_FAILIFTHERE,
         FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, TRUE, nullptr, &stream);
     if (FAILED(hr)) tempPath_.clear();
     return hr;

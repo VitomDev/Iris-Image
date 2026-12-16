@@ -1,5 +1,6 @@
 #include "errors.h"
 
+#include <mferror.h>
 #include <wincodec.h>
 
 namespace iris {
@@ -23,7 +24,29 @@ std::wstring DescribeError(HRESULT hr) {
         case WINCODEC_ERR_UNKNOWNIMAGEFORMAT:
             return L"The file is not a supported image.";
         case kErrorNoFreeName:
-            return L"No free file name was found for the converted image.";
+            return L"No free file name was found for the converted file.";
+        case kErrorWrongKind:
+            return L"The file cannot be converted to that format.";
+        case kErrorNoVideo:
+            return L"The file has no video.";
+        case kErrorNoAudio:
+            return L"The file has no audio.";
+        case kErrorTooLongForGif:
+            return L"Only videos up to 60 seconds long can become GIFs.";
+        case kErrorTooLargeForWav:
+            return L"The audio is too long for a WAV file (4 GB at most).";
+        case kErrorCanceled:
+            return L"Canceled.";
+        case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:
+        case MF_E_UNSUPPORTED_SCHEME:
+        case MF_E_UNSUPPORTED_FORMAT:
+        case MF_E_INVALIDMEDIATYPE:
+        case MF_E_TOPO_CODEC_NOT_FOUND:
+        case MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_MEDIATYPE_COMBINATION:
+            return L"Windows cannot read this file. Its codec may need an extension from the Microsoft Store.";
+        case MF_E_INVALID_FILE_FORMAT:
+        case MF_E_BYTESTREAM_UNKNOWN_LENGTH:
+            return L"The file is damaged or incomplete.";
         case HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND):
         case HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND):
             return L"The file no longer exists.";
@@ -37,7 +60,7 @@ std::wstring DescribeError(HRESULT hr) {
         case STG_E_MEDIUMFULL:
             return L"There is not enough disk space.";
         case E_OUTOFMEMORY:
-            return L"There is not enough memory to convert the image.";
+            return L"There is not enough memory to convert the file.";
     }
 
     // Prefer English to match the rest of Iris; fall back to the system language.

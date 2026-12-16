@@ -7,6 +7,10 @@
 #include <windows.h>
 #include <objbase.h>
 #include <aclapi.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -15,6 +19,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +30,9 @@
 
 #include "core/converter.h"
 #include "core/errors.h"
+#include "core/formats.h"
 #include "core/image.h"
+#include "core/media.h"
 #include "core/output_file.h"
 
 using Microsoft::WRL::ComPtr;
@@ -485,7 +492,7 @@ TEST(OddDimensionsArePreserved) {
     const std::wstring source = dir / L"odd.png";
     SaveImage(Quadrants(1, 999).Get(), Format::Png, source);
     for (Format format : iris::kAllFormats) {
-        if (format == Format::Png || format == Format::Ico) continue;
+        if (format == Format::Png || format == Format::Ico || iris::IsMediaFormat(format)) continue;
         const iris::FileResult result = Convert(source, format);
         CHECK(result.outcome == Outcome::Converted);
         const Pixels p = Load(result.outputPath);
@@ -685,6 +692,440 @@ TEST(BatchContinuesAfterFailures) {
     CHECK(dir.Files().size() == 13 + 13);
 }
 
+// --- Video and audio tests -------------------------------------------------
+
+constexpr LONGLONG kSecond = 10000000;
+
+struct MediaFoundationScope {
+    MediaFoundationScope() { CHECK_HR(MFStartup(MF_VERSION, MFSTARTUP_LITE)); }
+    ~MediaFoundationScope() { MFShutdown(); }
+};
+
+struct VideoSpec {
+    UINT32 width = 160;
+    UINT32 height = 120;
+    UINT32 fps = 10;
+    UINT32 frames = 20;
+    bool audio = true;
+    UINT32 rotation = 0;  // Stored as metadata, like phones do.
+};
+
+ComPtr<IMFMediaType> AacType() {
+    ComPtr<IMFCollection> types;
+    CHECK_HR(MFTranscodeGetAudioOutputAvailableTypes(MFAudioFormat_AAC, MFT_ENUM_FLAG_ALL & ~MFT_ENUM_FLAG_FIELDOFUSE,
+                                                     nullptr, &types));
+    DWORD count = 0;
+    CHECK_HR(types->GetElementCount(&count));
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IUnknown> element;
+        ComPtr<IMFMediaType> type;
+        CHECK_HR(types->GetElement(i, &element));
+        CHECK_HR(element.As(&type));
+        if (MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) == 48000 &&
+            MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0) == 2) {
+            return type;
+        }
+    }
+    CHECK(false);
+    return nullptr;
+}
+
+ComPtr<IMFMediaType> PcmType(UINT32 rate, UINT32 channels) {
+    ComPtr<IMFMediaType> type;
+    CHECK_HR(MFCreateMediaType(&type));
+    CHECK_HR(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio));
+    CHECK_HR(type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM));
+    CHECK_HR(type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16));
+    CHECK_HR(type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate));
+    CHECK_HR(type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels));
+    CHECK_HR(type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2));
+    CHECK_HR(type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels * 2));
+    return type;
+}
+
+ComPtr<IMFSample> MakeSample(const void* data, DWORD size, LONGLONG time, LONGLONG duration) {
+    ComPtr<IMFMediaBuffer> buffer;
+    CHECK_HR(MFCreateMemoryBuffer(size, &buffer));
+    BYTE* bytes = nullptr;
+    CHECK_HR(buffer->Lock(&bytes, nullptr, nullptr));
+    std::memcpy(bytes, data, size);
+    CHECK_HR(buffer->Unlock());
+    CHECK_HR(buffer->SetCurrentLength(size));
+    ComPtr<IMFSample> sample;
+    CHECK_HR(MFCreateSample(&sample));
+    CHECK_HR(sample->AddBuffer(buffer.Get()));
+    CHECK_HR(sample->SetSampleTime(time));
+    CHECK_HR(sample->SetSampleDuration(duration));
+    return sample;
+}
+
+std::vector<BYTE> Tone(UINT32 rate, UINT32 channels, UINT32 frames, UINT32 firstFrame) {
+    std::vector<BYTE> pcm(static_cast<size_t>(frames) * channels * 2);
+    auto* samples = reinterpret_cast<int16_t*>(pcm.data());
+    for (UINT32 i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(firstFrame + i) / rate;
+        const auto value = static_cast<int16_t>(8000 * std::sin(2 * 3.14159265358979 * 440 * t));
+        for (UINT32 c = 0; c < channels; ++c) samples[i * channels + c] = value;
+    }
+    return pcm;
+}
+
+// Writes an MP4 (whatever the extension) with H.264 frames whose top half is
+// white and bottom half black, and optionally a 440 Hz AAC tone.
+void MakeVideo(const std::wstring& path, const VideoSpec& spec) {
+    MediaFoundationScope mediaFoundation;
+    ComPtr<IMFAttributes> attributes;
+    CHECK_HR(MFCreateAttributes(&attributes, 2));
+    CHECK_HR(attributes->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4));
+    CHECK_HR(attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE));
+    ComPtr<IMFSinkWriter> writer;
+    CHECK_HR(MFCreateSinkWriterFromURL(path.c_str(), nullptr, attributes.Get(), &writer));
+
+    ComPtr<IMFMediaType> videoOut;
+    ComPtr<IMFMediaType> videoIn;
+    CHECK_HR(MFCreateMediaType(&videoOut));
+    CHECK_HR(videoOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+    CHECK_HR(videoOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264));
+    CHECK_HR(videoOut->SetUINT32(MF_MT_AVG_BITRATE, 800000));
+    CHECK_HR(videoOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
+    CHECK_HR(MFSetAttributeSize(videoOut.Get(), MF_MT_FRAME_SIZE, spec.width, spec.height));
+    CHECK_HR(MFSetAttributeRatio(videoOut.Get(), MF_MT_FRAME_RATE, spec.fps, 1));
+    CHECK_HR(MFSetAttributeRatio(videoOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
+    if (spec.rotation) CHECK_HR(videoOut->SetUINT32(MF_MT_VIDEO_ROTATION, spec.rotation));
+    CHECK_HR(MFCreateMediaType(&videoIn));
+    CHECK_HR(videoOut->CopyAllItems(videoIn.Get()));
+    CHECK_HR(videoIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+    CHECK_HR(videoIn->DeleteItem(MF_MT_AVG_BITRATE));
+    CHECK_HR(videoIn->DeleteItem(MF_MT_VIDEO_ROTATION));
+    DWORD videoStream = 0;
+    CHECK_HR(writer->AddStream(videoOut.Get(), &videoStream));
+    CHECK_HR(writer->SetInputMediaType(videoStream, videoIn.Get(), nullptr));
+
+    DWORD audioStream = 0;
+    if (spec.audio) {
+        CHECK_HR(writer->AddStream(AacType().Get(), &audioStream));
+        CHECK_HR(writer->SetInputMediaType(audioStream, PcmType(48000, 2).Get(), nullptr));
+    }
+    CHECK_HR(writer->BeginWriting());
+
+    std::vector<BYTE> frame(static_cast<size_t>(spec.width) * spec.height * 3 / 2, 128);
+    std::memset(frame.data(), 235, static_cast<size_t>(spec.width) * spec.height / 2);
+    std::memset(frame.data() + spec.width * spec.height / 2, 16, static_cast<size_t>(spec.width) * spec.height / 2);
+    const LONGLONG frameTime = kSecond / spec.fps;
+    const UINT32 audioFramesPerVideoFrame = 48000 / spec.fps;
+    for (UINT32 i = 0; i < spec.frames; ++i) {
+        CHECK_HR(writer->WriteSample(videoStream, MakeSample(frame.data(), static_cast<DWORD>(frame.size()),
+                                                             i * frameTime, frameTime).Get()));
+        if (spec.audio) {
+            const std::vector<BYTE> pcm = Tone(48000, 2, audioFramesPerVideoFrame, i * audioFramesPerVideoFrame);
+            CHECK_HR(writer->WriteSample(audioStream, MakeSample(pcm.data(), static_cast<DWORD>(pcm.size()),
+                                                                 i * frameTime, frameTime).Get()));
+        }
+    }
+    CHECK_HR(writer->Finalize());
+}
+
+void MakeWav(const std::wstring& path, UINT32 rate, UINT16 channels, UINT32 frames) {
+    const std::vector<BYTE> pcm = Tone(rate, channels, frames, 0);
+    std::vector<BYTE> file(44);
+    auto put32 = [&](size_t at, UINT32 v) { std::memcpy(file.data() + at, &v, 4); };
+    auto put16 = [&](size_t at, UINT16 v) { std::memcpy(file.data() + at, &v, 2); };
+    std::memcpy(file.data(), "RIFF", 4);
+    put32(4, static_cast<UINT32>(36 + pcm.size()));
+    std::memcpy(file.data() + 8, "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);
+    put16(22, channels);
+    put32(24, rate);
+    put32(28, rate * channels * 2);
+    put16(32, static_cast<UINT16>(channels * 2));
+    put16(34, 16);
+    std::memcpy(file.data() + 36, "data", 4);
+    put32(40, static_cast<UINT32>(pcm.size()));
+    file.insert(file.end(), pcm.begin(), pcm.end());
+    WriteBytes(path, file.data(), file.size());
+}
+
+struct MediaInfo {
+    bool video = false;
+    bool audio = false;
+    GUID videoSubtype{};
+    GUID audioSubtype{};
+    UINT32 width = 0;
+    UINT32 height = 0;
+    UINT32 rotation = 0;
+    UINT32 sampleRate = 0;
+    UINT32 channels = 0;
+    double seconds = 0;
+};
+
+MediaInfo Probe(const std::wstring& path) {
+    MediaFoundationScope mediaFoundation;
+    ComPtr<IMFSourceReader> reader;
+    CHECK_HR(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader));
+    MediaInfo info;
+    for (DWORD stream = 0;; ++stream) {
+        ComPtr<IMFMediaType> type;
+        if (FAILED(reader->GetNativeMediaType(stream, 0, &type))) break;
+        GUID major{};
+        CHECK_HR(type->GetGUID(MF_MT_MAJOR_TYPE, &major));
+        if (major == MFMediaType_Video) {
+            info.video = true;
+            CHECK_HR(type->GetGUID(MF_MT_SUBTYPE, &info.videoSubtype));
+            CHECK_HR(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &info.width, &info.height));
+            info.rotation = MFGetAttributeUINT32(type.Get(), MF_MT_VIDEO_ROTATION, 0);
+        } else if (major == MFMediaType_Audio) {
+            info.audio = true;
+            CHECK_HR(type->GetGUID(MF_MT_SUBTYPE, &info.audioSubtype));
+            info.sampleRate = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+            info.channels = MFGetAttributeUINT32(type.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+        }
+    }
+    PROPVARIANT duration;
+    PropVariantInit(&duration);
+    if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+                                                   MF_PD_DURATION, &duration)) &&
+        duration.vt == VT_UI8) {
+        info.seconds = static_cast<double>(duration.uhVal.QuadPart) / kSecond;
+    }
+    PropVariantClear(&duration);
+    return info;
+}
+
+UINT GifFrameCount(const std::wstring& path) {
+    ComPtr<IWICBitmapDecoder> decoder;
+    CHECK_HR(Factory()->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                  &decoder));
+    UINT count = 0;
+    CHECK_HR(decoder->GetFrameCount(&count));
+    return count;
+}
+
+bool Near(double value, double expected, double tolerance) { return std::abs(value - expected) <= tolerance; }
+
+TEST(KindsFollowExtensions) {
+    CHECK(iris::KindFromExtension(L".PNG") == iris::SourceKind::Image);
+    CHECK(iris::KindFromExtension(L"mov") == iris::SourceKind::Video);
+    CHECK(iris::KindFromExtension(L".Mp4") == iris::SourceKind::Video);
+    CHECK(iris::KindFromExtension(L".flac") == iris::SourceKind::Audio);
+    CHECK(iris::KindFromExtension(L".ts") == iris::SourceKind::Unknown);  // TypeScript, not video.
+    CHECK(iris::KindFromExtension(L"") == iris::SourceKind::Unknown);
+    CHECK(iris::CanConvert(iris::SourceKind::Video, Format::Gif));
+    CHECK(iris::CanConvert(iris::SourceKind::Video, Format::Mp3));
+    CHECK(!iris::CanConvert(iris::SourceKind::Video, Format::Png));
+    CHECK(!iris::CanConvert(iris::SourceKind::Audio, Format::Mp4));
+    CHECK(!iris::CanConvert(iris::SourceKind::Image, Format::Mp4));
+    Format format{};
+    CHECK(iris::ParseFormatId(L"MP3", format) && format == Format::Mp3);
+    CHECK(iris::ParseFormatId(L"m4v", format) && format == Format::Mp4);
+}
+
+TEST(VideoToMp4) {
+    TempDir dir;
+    const std::wstring source = dir / L"clip.mov";
+    MakeVideo(source, {});
+    const iris::FileResult result = Convert(source, Format::Mp4);
+    CHECK(result.outcome == Outcome::Converted);
+    CHECK(result.outputPath == dir / L"clip.mp4");
+    const MediaInfo info = Probe(result.outputPath);
+    CHECK(info.video && info.videoSubtype == MFVideoFormat_H264);
+    CHECK(info.width == 160 && info.height == 120);
+    CHECK(info.audio && info.audioSubtype == MFAudioFormat_AAC);
+    CHECK(Near(info.seconds, 2.0, 0.25));
+    CHECK(dir.Files().size() == 2);
+}
+
+TEST(VideoWithoutAudioToMp4) {
+    TempDir dir;
+    VideoSpec spec;
+    spec.audio = false;
+    MakeVideo(dir / L"silent.m4v", spec);
+    // .m4v counts as MP4 already; a phone-style .3gp copy does not.
+    CHECK(CopyFileW((dir / L"silent.m4v").c_str(), (dir / L"silent.3gp").c_str(), TRUE));
+    CHECK(Convert(dir / L"silent.m4v", Format::Mp4).outcome == Outcome::AlreadyInFormat);
+    const iris::FileResult result = Convert(dir / L"silent.3gp", Format::Mp4);
+    CHECK(result.outcome == Outcome::Converted);
+    const MediaInfo info = Probe(result.outputPath);
+    CHECK(info.video && !info.audio);
+}
+
+TEST(VideoToAudioFormats) {
+    TempDir dir;
+    const std::wstring source = dir / L"clip.mp4";
+    MakeVideo(source, {});
+    const struct {
+        Format format;
+        GUID subtype;
+    } cases[] = {{Format::M4a, MFAudioFormat_AAC}, {Format::Mp3, MFAudioFormat_MP3}, {Format::Wav, MFAudioFormat_PCM}};
+    for (const auto& test : cases) {
+        const iris::FileResult result = Convert(source, test.format);
+        CHECK(result.outcome == Outcome::Converted);
+        const MediaInfo info = Probe(result.outputPath);
+        CHECK(!info.video);
+        CHECK(info.audio && info.audioSubtype == test.subtype);
+        CHECK(info.sampleRate == 48000 && info.channels == 2);
+        CHECK(Near(info.seconds, 2.0, 0.25));
+    }
+    // A WAV file is a 44-byte header and 16-bit samples: 2 s of 48 kHz stereo.
+    const std::vector<BYTE> wav = ReadBytes(dir / L"clip.wav");
+    CHECK(std::memcmp(wav.data(), "RIFF", 4) == 0 && std::memcmp(wav.data() + 8, "WAVE", 4) == 0);
+    CHECK(Near(static_cast<double>(wav.size() - 44), 2.0 * 48000 * 4, 0.1 * 48000 * 4));
+}
+
+TEST(AudioToAudioFormats) {
+    TempDir dir;
+    MakeWav(dir / L"tone.wav", 44100, 1, 44100 * 3 / 2);
+    for (Format format : {Format::Mp3, Format::M4a}) {
+        const iris::FileResult result = Convert(dir / L"tone.wav", format);
+        CHECK(result.outcome == Outcome::Converted);
+        const MediaInfo info = Probe(result.outputPath);
+        CHECK(info.audio && info.sampleRate == 44100 && info.channels == 1);
+        CHECK(Near(info.seconds, 1.5, 0.25));
+    }
+    const iris::FileResult back = Convert(dir / L"tone.mp3", Format::Wav);
+    CHECK(back.outcome == Outcome::Converted && back.outputPath == dir / L"tone (1).wav");
+    CHECK(Convert(dir / L"tone.wav", Format::Wav).outcome == Outcome::AlreadyInFormat);
+}
+
+TEST(VideoToGif) {
+    TempDir dir;
+    const std::wstring source = dir / L"clip.mp4";
+    VideoSpec spec;
+    spec.width = 640;
+    spec.height = 360;
+    spec.fps = 25;
+    spec.frames = 50;  // 2 seconds.
+    MakeVideo(source, spec);
+    const iris::FileResult result = Convert(source, Format::Gif);
+    CHECK(result.outcome == Outcome::Converted);
+    const Pixels p = Load(result.outputPath);
+    CHECK(p.container == GUID_ContainerFormatGif);
+    CHECK(p.width == 480 && p.height == 270);  // Longest side 480, same shape.
+    CHECK(Near(p.At(240, 40), kWhite, 40));
+    CHECK(Near(p.At(240, 230), Bgra{16, 16, 16, 255}, 40));
+    // The frames are all the same, so they are merged into one 2-second frame.
+    CHECK(GifFrameCount(result.outputPath) == 1);
+}
+
+TEST(RotatedVideosComeOutUpright) {
+    TempDir dir;
+    VideoSpec upsideDown;
+    upsideDown.rotation = 180;
+    MakeVideo(dir / L"flipped.mp4", upsideDown);
+    const Pixels gif = Load(Convert(dir / L"flipped.mp4", Format::Gif).outputPath);
+    CHECK(Near(gif.At(80, 10), Bgra{16, 16, 16, 255}, 40));  // The stored bottom is shown on top.
+    CHECK(Near(gif.At(80, 110), kWhite, 40));
+
+    VideoSpec sideways;
+    sideways.rotation = 90;
+    MakeVideo(dir / L"portrait.mov", sideways);
+    const iris::FileResult mp4 = Convert(dir / L"portrait.mov", Format::Mp4);
+    CHECK(mp4.outcome == Outcome::Converted);
+    const MediaInfo info = Probe(mp4.outputPath);
+    CHECK(info.width == 120 && info.height == 160 && info.rotation == 0);
+}
+
+TEST(LongVideoToGifFails) {
+    TempDir dir;
+    VideoSpec spec;
+    spec.width = 64;
+    spec.height = 48;
+    spec.fps = 1;
+    spec.frames = 62;
+    spec.audio = false;
+    MakeVideo(dir / L"long.mp4", spec);
+    const iris::FileResult result = Convert(dir / L"long.mp4", Format::Gif);
+    CHECK(result.outcome == Outcome::Failed && result.error == iris::kErrorTooLongForGif);
+    CHECK(dir.Files().size() == 1);
+}
+
+TEST(MissingStreamsFailCleanly) {
+    TempDir dir;
+    VideoSpec spec;
+    spec.audio = false;
+    MakeVideo(dir / L"silent.mp4", spec);
+    MakeWav(dir / L"tone.wav", 48000, 2, 4800);
+    const iris::FileResult noAudio = Convert(dir / L"silent.mp4", Format::Mp3);
+    CHECK(noAudio.outcome == Outcome::Failed && noAudio.error == iris::kErrorNoAudio);
+    CHECK(Convert(dir / L"silent.mp4", Format::Wav).error == iris::kErrorNoAudio);
+    CHECK(Convert(dir / L"tone.wav", Format::Mp4).error == iris::kErrorWrongKind);
+    CHECK(Convert(dir / L"tone.wav", Format::Gif).error == iris::kErrorWrongKind);
+    CHECK(Convert(dir / L"silent.mp4", Format::Png).error == iris::kErrorWrongKind);
+    SaveImage(Quadrants(8, 8).Get(), Format::Png, dir / L"photo.png");
+    CHECK(Convert(dir / L"photo.png", Format::Mp4).error == iris::kErrorWrongKind);
+    CHECK(iris::DescribeError(iris::kErrorWrongKind) == L"The file cannot be converted to that format.");
+    CHECK(dir.Files().size() == 3);
+}
+
+TEST(CorruptVideoFailsCleanly) {
+    TempDir dir;
+    MakeVideo(dir / L"good.mp4", {});
+    std::vector<BYTE> bytes = ReadBytes(dir / L"good.mp4");
+    for (size_t i = 64; i < bytes.size(); i += 7) bytes[i] ^= 0x5A;
+    WriteBytes(dir / L"scrambled.mov", bytes.data(), bytes.size());
+    const char text[] = "Not a video at all.";
+    WriteBytes(dir / L"notes.mkv", text, sizeof(text) - 1);
+    for (const wchar_t* name : {L"scrambled.mov", L"notes.mkv"}) {
+        for (Format format : {Format::Mp4, Format::Mp3, Format::Gif, Format::Wav}) {
+            const iris::FileResult result = Convert(dir / name, format);
+            if (result.outcome == Outcome::Converted) {
+                CHECK(DeleteFileW(result.outputPath.c_str()));  // Decoders may skip damage; also fine.
+            } else {
+                CHECK(result.outcome == Outcome::Failed);
+                CHECK(!iris::DescribeError(result.error).empty());
+            }
+        }
+    }
+    CHECK(dir.Files().size() == 3);  // No temporary files left.
+}
+
+TEST(MediaProgressAndCancel) {
+    TempDir dir;
+    VideoSpec spec;
+    spec.frames = 40;
+    MakeVideo(dir / L"a.mov", spec);
+    MakeVideo(dir / L"b.mov", spec);
+
+    std::atomic<int> reports{0};
+    std::atomic<int> lastPermille{0};
+    iris::ConvertOptions watch;
+    watch.progress = [&](size_t, double progress) {
+        ++reports;
+        lastPermille = static_cast<int>(progress * 1000);
+    };
+    const std::vector<iris::FileResult> converted =
+        iris::ConvertFiles({dir / L"a.mov", dir / L"b.mov"}, Format::M4a, watch);
+    CHECK(converted[0].outcome == Outcome::Converted && converted[1].outcome == Outcome::Converted);
+    CHECK(reports > 10);
+    CHECK(lastPermille == 1000);
+
+    // Canceling during the first file stops it and skips the second; nothing is left behind.
+    std::atomic<bool> cancel{false};
+    iris::ConvertOptions stop;
+    stop.cancel = &cancel;
+    stop.progress = [&](size_t, double progress) {
+        if (progress > 0.05) cancel = true;
+    };
+    const std::vector<iris::FileResult> canceled =
+        iris::ConvertFiles({dir / L"a.mov", dir / L"b.mov"}, Format::Mp4, stop);
+    CHECK(canceled[0].outcome == Outcome::Canceled && canceled[1].outcome == Outcome::Canceled);
+    CHECK(dir.Files().size() == 4);
+}
+
+TEST(MixedBatchRoutesEachFile) {
+    TempDir dir;
+    VideoSpec spec;
+    spec.audio = false;
+    MakeVideo(dir / L"clip.mp4", spec);
+    SaveImage(Quadrants(16, 16).Get(), Format::Png, dir / L"photo.png");
+    MakeWav(dir / L"tone.wav", 48000, 2, 4800);
+    const std::vector<iris::FileResult> results =
+        iris::ConvertFiles({dir / L"clip.mp4", dir / L"photo.png", dir / L"tone.wav"}, Format::Gif);
+    CHECK(results[0].outcome == Outcome::Converted && Exists(dir / L"clip.gif"));
+    CHECK(results[1].outcome == Outcome::Converted && Exists(dir / L"photo.gif"));
+    CHECK(results[2].outcome == Outcome::Failed && results[2].error == iris::kErrorWrongKind);
+}
+
 // --- End-to-end tests with Iris.exe ----------------------------------------
 
 DWORD RunWorker(const std::wstring& arguments) {
@@ -725,6 +1166,14 @@ TEST(WorkerReadsAndDeletesListFile) {
     CHECK(RunWorker(L"convert bmp --list \"" + listPath + L"\"") == 0);
     for (int i = 0; i < 3; ++i) CHECK(Exists(dir / (L"list" + std::to_wstring(i) + L".bmp")));
     CHECK(!Exists(listPath));
+}
+
+TEST(WorkerConvertsVideo) {
+    if (g_worker.empty()) return;
+    TempDir dir;
+    MakeVideo(dir / L"movie clip.mov", {});
+    CHECK(RunWorker(L"convert mp3 \"" + (dir / L"movie clip.mov") + L"\"") == 0);
+    CHECK(Probe(dir / L"movie clip.mp3").audio);
 }
 
 TEST(WorkerRejectsBadArguments) {
@@ -793,13 +1242,14 @@ EXPCMDSTATE State(IExplorerCommand* command, IShellItemArray* items) {
 TEST(ShellMenuStructure) {
     if (g_worker.empty()) return;
     const ComPtr<IExplorerCommand> root = LoadRootCommand();
-    CHECK(Title(root.Get()) == L"Iris Image \x2014 Convert to...");
+    CHECK(Title(root.Get()) == L"Iris Media \x2014 Convert to...");
     EXPCMDFLAGS flags = 0;
     CHECK_HR(root->GetFlags(&flags));
     CHECK(flags & ECF_HASSUBCOMMANDS);
     const std::vector<ComPtr<IExplorerCommand>> commands = SubCommands(root.Get());
-    const wchar_t* expected[] = {L"PNG", L"JPG", L"WebP", L"BMP", L"GIF", L"TIFF", L"ICO"};
-    CHECK(commands.size() == 7);
+    const wchar_t* expected[] = {L"PNG", L"JPG", L"WebP", L"BMP", L"GIF", L"TIFF",
+                                 L"ICO", L"MP4", L"M4A", L"MP3", L"WAV"};
+    CHECK(commands.size() == 11);
     for (size_t i = 0; i < commands.size(); ++i) CHECK(Title(commands[i].Get()) == expected[i]);
 }
 
@@ -818,6 +1268,31 @@ TEST(ShellHidesFormatOfWholeSelection) {
     CHECK(State(commands[0].Get(), mixed.Get()) == ECS_ENABLED);
     CHECK(State(commands[1].Get(), mixed.Get()) == ECS_ENABLED);
     CHECK(State(commands[1].Get(), jpeg.Get()) == ECS_HIDDEN);   // .jpeg counts as JPG
+}
+
+TEST(ShellShowsFormatsForTheKindOfFile) {
+    if (g_worker.empty()) return;
+    TempDir dir;
+    for (const wchar_t* name : {L"clip.mov", L"clip.mp4", L"song.flac", L"song.mp3", L"photo.png"}) {
+        WriteBytes(dir / name, "x", 1);  // The menu only looks at extensions.
+    }
+    const std::vector<ComPtr<IExplorerCommand>> commands = SubCommands(LoadRootCommand().Get());
+    auto visible = [&](const std::vector<std::wstring>& names) {
+        std::vector<std::wstring> paths;
+        for (const std::wstring& name : names) paths.push_back(dir / name);
+        const ComPtr<IShellItemArray> items = ItemArray(paths);
+        std::wstring shown;
+        for (const ComPtr<IExplorerCommand>& command : commands) {
+            if (State(command.Get(), items.Get()) == ECS_ENABLED) shown += Title(command.Get()) + L" ";
+        }
+        return shown;
+    };
+    CHECK(visible({L"clip.mov"}) == L"GIF MP4 M4A MP3 WAV ");
+    CHECK(visible({L"clip.mp4"}) == L"GIF M4A MP3 WAV ");
+    CHECK(visible({L"song.flac"}) == L"M4A MP3 WAV ");
+    CHECK(visible({L"song.mp3"}) == L"M4A WAV ");
+    CHECK(visible({L"song.mp3", L"photo.png"}) == L"JPG WebP BMP GIF TIFF ICO M4A WAV ");
+    CHECK(visible({L"clip.mp4", L"song.mp3"}) == L"GIF M4A MP3 WAV ");
 }
 
 TEST(ShellMenuIsFastForLargeSelections) {
