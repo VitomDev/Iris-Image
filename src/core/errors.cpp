@@ -37,6 +37,8 @@ std::wstring DescribeError(HRESULT hr) {
             return L"The audio is too long for a WAV file (4 GB at most).";
         case kErrorEditedVideo:
             return L"The file was edited in a way Iris Media cannot follow. Export it as a new file first.";
+        case kErrorUnreadableAudio:
+            return L"Windows cannot read the audio of this file.";
         case kErrorStalled:
             return L"Windows stopped responding while reading this file.";
         case kErrorCanceled:

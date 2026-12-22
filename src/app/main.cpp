@@ -12,6 +12,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <new>
 #include <string>
 #include <vector>
@@ -81,9 +82,13 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
     size_t alreadyInFormat = 0;
     size_t canceled = 0;
     std::vector<size_t> failures;
+    std::vector<size_t> warnings;
     for (size_t i = 0; i < results.size(); ++i) {
         switch (results[i].outcome) {
-            case iris::Outcome::Converted: ++converted; break;
+            case iris::Outcome::Converted:
+                ++converted;
+                if (FAILED(results[i].warning)) warnings.push_back(i);
+                break;
             case iris::Outcome::AlreadyInFormat: ++alreadyInFormat; break;
             case iris::Outcome::Failed: failures.push_back(i); break;
             case iris::Outcome::Canceled: ++canceled; break;
@@ -93,7 +98,7 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
     if (canceled > 0) return;
 
     const std::wstring label = iris::FormatLabel(target);
-    if (failures.empty()) {
+    if (failures.empty() && warnings.empty()) {
         // Success is visible in Explorer itself. Only explain why nothing happened.
         if (converted > 0 || alreadyInFormat == 0) return;
         const std::wstring message = paths.size() == 1
@@ -104,6 +109,11 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
     }
 
     if (paths.size() == 1) {
+        if (failures.empty()) {
+            iris::ShowNotification(L"Converted " + FileName(paths[0]) + L" without sound",
+                                   iris::DescribeError(results[0].warning));
+            return;
+        }
         iris::ShowNotification(L"Could not convert " + FileName(paths[0]),
                                iris::DescribeError(results[0].error));
         return;
@@ -118,6 +128,16 @@ void ReportResults(const std::vector<std::wstring>& paths, const std::vector<iri
     }
     if (failures.size() > kMaxListedFailures) {
         message += L"\nand " + std::to_wstring(failures.size() - kMaxListedFailures) + L" more failed.";
+    }
+    size_t listed = std::min(failures.size(), kMaxListedFailures);
+    for (size_t i = 0; i < warnings.size(); ++i, ++listed) {
+        if (!message.empty()) message += L'\n';
+        if (listed >= kMaxListedFailures) {
+            message += L"and " + std::to_wstring(warnings.size() - i) + L" converted without sound.";
+            break;
+        }
+        message += FileName(paths[warnings[i]]) + L": converted without sound. " +
+                   iris::DescribeError(results[warnings[i]].warning);
     }
     iris::ShowNotification(title, message);
 }

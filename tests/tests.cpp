@@ -1571,6 +1571,35 @@ TEST(DamagedMovIndexesAreRejected) {
     CHECK(!iris::ReadMovIndex(dir / L"missing.mp4", index));
 }
 
+TEST(AudioOfTransportStreamsIsFound) {
+    TempDir dir;
+    auto packet = [](int pid, std::vector<BYTE> section) {
+        section[2] = static_cast<BYTE>(section.size() - 3 + 4);  // The length counts the checksum.
+        std::vector<BYTE> bytes = {0x47, static_cast<BYTE>(0x40 | pid >> 8), static_cast<BYTE>(pid), 0x10, 0};
+        Append(bytes, section);
+        bytes.resize(188, 0xFF);
+        return bytes;
+    };
+    for (const bool blurayTimes : {false, true}) {
+        for (const BYTE audioType : {BYTE{0x0F}, BYTE{0x81}, BYTE{0}}) {
+            std::vector<BYTE> map = {2, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, 0x1B, 0xE1, 0, 0xF0, 0};
+            if (audioType) Append(map, {audioType, 0xE1, 1, 0xF0, 0});
+            const std::vector<BYTE> packets[] = {
+                packet(0, {0, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0}), packet(0x1000, map),
+                packet(0x1FFF, {0, 0, 0}), packet(0x1FFF, {0, 0, 0}), packet(0x1FFF, {0, 0, 0})};
+            std::vector<BYTE> file;
+            for (const std::vector<BYTE>& bytes : packets) {
+                if (blurayTimes) Append(file, {0, 0, 0, 0});
+                Append(file, bytes);
+            }
+            WriteBytes(dir / L"clip.m2ts", file.data(), file.size());
+            CHECK(iris::TransportStreamHasAudio(dir / L"clip.m2ts") == (audioType != 0));
+        }
+    }
+    MakeVideo(dir / L"clip.mp4", {.frames = 5});
+    CHECK(!iris::TransportStreamHasAudio(dir / L"clip.mp4"));
+}
+
 // A memory stream whose nth write fails once, like a disk that is full for a moment.
 class FlakyStream final
     : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IStream> {

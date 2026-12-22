@@ -145,6 +145,7 @@ struct Source {
     UINT32 sampleRate = 0;
     UINT32 channels = 0;
     std::vector<Edit> audioEdits;
+    bool unreadableAudio = false;  // There is audio, but Windows cannot read it.
 };
 
 // Remembers the first failure of the output file. Media Foundation writes in the
@@ -490,7 +491,7 @@ LONGLONG EditedDuration(const std::vector<Edit>& edits, LONGLONG duration) {
 
 HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Source& source) {
     MovIndex index;
-    ReadMovIndex(path, index);
+    const bool isMov = ReadMovIndex(path, index);
     source.editLists = std::move(index.editListOffsets);
     ComPtr<IMFAttributes> attributes;
     source.samples = Microsoft::WRL::Make<SampleReader>();
@@ -554,6 +555,11 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Sourc
             if (source.sampleRate < 8000 || source.sampleRate > 192000) source.sampleRate = 48000;
             if (source.channels == 0) source.channels = 2;
         }
+    }
+    if (source.audioStream == kNoStream && useAudio) {
+        source.unreadableAudio =
+            isMov ? std::ranges::any_of(index.tracks, [](const MovTrack& track) { return !track.video; })
+                  : TransportStreamHasAudio(path);
     }
     if (useVideo) {
         hr = UseTrack(index, true, videoStreams, source.videoEdits, &source.frameTimes);
@@ -1149,7 +1155,7 @@ FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>>
 }
 
 HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* output,
-                     const MediaProgress& progress) {
+                     const MediaProgress& progress, HRESULT* warning) {
     MediaFoundation mediaFoundation;
     if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
     Source source;
@@ -1163,6 +1169,7 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
             plan.container = MFTranscodeContainerType_MPEG4;
             plan.video = true;
             if (source.audioStream != kNoStream) plan.audioSubtype = MFAudioFormat_AAC;
+            if (source.unreadableAudio && warning) *warning = kErrorUnreadableAudio;
             break;
         case Format::M4a:
             plan.container = MFTranscodeContainerType_MPEG4;
@@ -1178,7 +1185,9 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
         default:
             return kErrorWrongKind;
     }
-    if (target != Format::Mp4 && source.audioStream == kNoStream) return kErrorNoAudio;
+    if (target != Format::Mp4 && source.audioStream == kNoStream) {
+        return source.unreadableAudio ? kErrorUnreadableAudio : kErrorNoAudio;
+    }
     if (plan.video) {
         hr = MatchFrameRate(sourcePath, source, progress);
         if (FAILED(hr)) return hr;

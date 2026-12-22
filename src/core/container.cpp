@@ -1,10 +1,13 @@
-// Reads the index of MOV and MP4 files (ISO/IEC 14496-12). Every size and count
-// in the file is checked, because files can be damaged or made to look valid.
+// Reads the parts of video files that Media Foundation keeps to itself: the
+// index of MOV and MP4 files (ISO/IEC 14496-12) and the program map of MPEG
+// transport streams (ISO/IEC 13818-1). Every size and count in the file is
+// checked, because files can be damaged or made to look valid.
 
 #include "container.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 #include "output_file.h"
@@ -237,6 +240,87 @@ bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
         index.tracks.push_back(std::move(track));
     });
     return true;
+}
+
+bool TransportStreamHasAudio(const std::wstring& path) {
+    constexpr size_t kPacket = 188;
+    constexpr BYTE kSync = 0x47;
+    std::vector<BYTE> data(4 << 20);
+    data.resize(File(path).Read(0, data.data(), data.size()));
+
+    // M2TS files put a 4-byte time before each packet.
+    size_t start = 0;
+    size_t step = 0;
+    for (const size_t extra : {size_t{0}, size_t{4}}) {
+        if (data.size() < (kPacket + extra) * 5) continue;
+        bool matches = true;
+        for (size_t i = 0; i < 5; ++i) matches = matches && data[extra + i * (kPacket + extra)] == kSync;
+        if (matches) {
+            start = extra;
+            step = kPacket + extra;
+            break;
+        }
+    }
+    if (step == 0) return false;
+
+    int mapPid = -1;
+    std::vector<BYTE> section;
+    for (size_t at = start; at + kPacket <= data.size(); at += step) {
+        const BYTE* packet = data.data() + at;
+        if (packet[0] != kSync) return false;
+        const int pid = (packet[1] & 0x1F) << 8 | packet[2];
+        const bool first = (packet[1] & 0x40) != 0;
+        if (pid != (mapPid < 0 ? 0 : mapPid) || (packet[3] & 0x10) == 0) continue;
+        size_t payload = 4;
+        if (packet[3] & 0x20) payload += 1 + packet[4];
+        if (first && payload < kPacket) {
+            payload += 1 + packet[payload];  // Pointer to the start of the section.
+            section.clear();
+        } else if (section.empty()) {
+            continue;
+        }
+        if (payload >= kPacket) continue;
+        section.insert(section.end(), packet + payload, packet + kPacket);
+        if (section.size() < 12) continue;
+        // Header (3 bytes) + length, which includes a 4-byte checksum.
+        const size_t end = 3 + ((section[1] & 0x0F) << 8 | section[2]);
+        if (section.size() < end) continue;
+        if (end < 16) return false;
+
+        if (mapPid < 0) {  // Program association: take the first program.
+            for (size_t i = 8; i + 4 <= end - 4 && mapPid < 0; i += 4) {
+                if (section[i] != 0 || section[i + 1] != 0) mapPid = (section[i + 2] & 0x1F) << 8 | section[i + 3];
+            }
+            if (mapPid < 0) return false;
+            section.clear();
+            continue;
+        }
+        size_t i = 12 + ((section[10] & 0x0F) << 8 | section[11]);
+        while (i + 5 <= end - 4) {
+            const size_t next = i + 5 + ((section[i + 3] & 0x0F) << 8 | section[i + 4]);
+            switch (section[i]) {
+                case 0x03: case 0x04:             // MPEG audio.
+                case 0x0F: case 0x11:             // AAC.
+                case 0x80:                        // Blu-ray PCM.
+                case 0x81: case 0x84: case 0x87:  // Dolby Digital and Digital Plus.
+                case 0x82: case 0x85: case 0x86:  // DTS.
+                case 0x83:                        // Dolby TrueHD.
+                    return true;
+                case 0x06:  // Private data: the descriptors tell what it is.
+                    for (size_t d = i + 5; d + 2 <= std::min(next, end - 4); d += 2 + section[d + 1]) {
+                        const BYTE tag = section[d];
+                        if (tag == 0x6A || tag == 0x7A || tag == 0x7B || tag == 0x7C) return true;
+                        if (tag == 0x05 && d + 6 <= end - 4 && std::memcmp(&section[d + 2], "Opus", 4) == 0) {
+                            return true;
+                        }
+                    }
+                    break;
+            }
+            i = next;
+        }
+        return false;
+    }
+    return false;
 }
 
 }  // namespace iris

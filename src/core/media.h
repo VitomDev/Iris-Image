@@ -48,9 +48,11 @@ FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>>
 // Converts a video or audio file with Media Foundation into the stream:
 //  - MP4: H.264 video and AAC audio, at the source size (up to 4K).
 //  - M4A: AAC audio. MP3: MP3 audio. WAV: 16-bit PCM, at most two channels.
-// Only the first video and audio streams are kept.
+// Only the first video and audio streams are kept. warning, when given, is set to
+// what is missing from a file that was converted: kErrorUnreadableAudio for an MP4
+// without the sound of its source.
 HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* output,
-                     const MediaProgress& progress);
+                     const MediaProgress& progress, HRESULT* warning = nullptr);
 
 // Turns a video of up to a minute into a looping animated GIF, at most 480
 // pixels on its longest side and 10 frames per second. Longer videos fail with

@@ -8,8 +8,8 @@
 namespace iris {
 
 // What Media Foundation does not tell about a video file: it follows only some
-// of the edit lists of MOV and MP4 files, and not well. All times are in 100 ns
-// units.
+// of the edit lists of MOV and MP4 files (and not well), and says nothing about
+// audio tracks it cannot read. All times are in 100 ns units.
 
 // One stretch of a track that is played: its frames and samples from "from" up
 // to (not including) "to" are shown at their own time plus "shift".
@@ -40,5 +40,8 @@ struct MovIndex {
 // Reads the index of a MOV or MP4 file. False when the file is something else or
 // its index cannot be understood.
 bool ReadMovIndex(const std::wstring& path, MovIndex& index);
+
+// True when the file is an MPEG transport stream (MTS, M2TS, TS) with audio.
+bool TransportStreamHasAudio(const std::wstring& path);
 
 }  // namespace iris

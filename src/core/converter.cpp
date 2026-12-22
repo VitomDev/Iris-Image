@@ -87,19 +87,19 @@ FileResult ConvertMediaFile(IWICImagingFactory* factory, const std::wstring& sou
         return result;
     }
 
+    FileResult result;
     OutputFile output;
     {
         ComPtr<IStream> stream;
         HRESULT hr = output.Create(sourcePath, stream);
         if (SUCCEEDED(hr)) {
             hr = target == Format::Gif ? ConvertVideoToGif(factory, sourcePath, stream.Get(), progress)
-                                       : ConvertMedia(sourcePath, target, stream.Get(), progress);
+                                       : ConvertMedia(sourcePath, target, stream.Get(), progress, &result.warning);
         }
         if (SUCCEEDED(hr)) hr = stream->Commit(STGC_DEFAULT);
         if (FAILED(hr)) return Failure(hr);
     }
 
-    FileResult result;
     const HRESULT hr = output.Commit(sourcePath, FormatExtension(target), result.outputPath);
     if (FAILED(hr)) return Failure(hr);
     result.outcome = Outcome::Converted;

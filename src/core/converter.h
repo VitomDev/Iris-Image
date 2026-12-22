@@ -22,6 +22,7 @@ struct FileResult {
     Outcome outcome = Outcome::Failed;
     HRESULT error = S_OK;     // Set when outcome is Failed.
     std::wstring outputPath;  // Set when outcome is Converted.
+    HRESULT warning = S_OK;   // Set when outcome is Converted but something is missing.
 };
 
 struct ConvertOptions {
