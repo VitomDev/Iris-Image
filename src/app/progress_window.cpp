@@ -27,7 +27,7 @@ constexpr UINT_PTR kShowTimer = 1;
 constexpr UINT_PTR kRefreshTimer = 2;
 constexpr UINT kShowDelayMs = 700;
 constexpr UINT kRefreshMs = 100;
-constexpr int kCancelId = 1;
+constexpr int kCancelId = IDCANCEL;  // Not IDOK, which Enter sends from anywhere in the window.
 
 // Layout in 96-DPI pixels.
 constexpr int kWidth = 420;
@@ -225,8 +225,12 @@ private:
             case WM_TIMER:
                 if (wParam == kShowTimer) {
                     KillTimer(window, kShowTimer);
-                    ShowWindow(window, SW_SHOWNORMAL);
-                    SetFocus(button_);
+                    // The user may be typing somewhere else by now: appear on top but do
+                    // not take the keyboard, or a space or Enter would cancel the batch.
+                    ShowWindow(window, SW_SHOWNOACTIVATE);
+                    for (const HWND place : {HWND_TOPMOST, HWND_NOTOPMOST}) {
+                        SetWindowPos(window, place, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
                     SetTimer(window, kRefreshTimer, kRefreshMs, nullptr);
                 } else if (wParam == kRefreshTimer) {
                     InvalidateRect(window, nullptr, FALSE);
@@ -234,8 +238,11 @@ private:
                 }
                 return 0;
             case WM_COMMAND:
-                if (LOWORD(wParam) == kCancelId || LOWORD(wParam) == IDCANCEL) Cancel();
+                if (LOWORD(wParam) == kCancelId) Cancel();  // The button, or Escape.
                 return 0;
+            case DM_GETDEFID:
+                // Enter presses the button only once the user has moved to it with Tab.
+                return GetFocus() == button_ ? MAKELRESULT(kCancelId, DC_HASDEFID) : 0;
             case WM_CLOSE:
                 Cancel();  // The window goes away once the conversion has stopped.
                 return 0;
