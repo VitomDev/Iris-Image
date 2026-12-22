@@ -11,7 +11,8 @@
 ; Built by build.ps1, which passes /DBuildDir=<folder with the binaries>.
 
 #define AppVersion "2.0.0"
-#define Clsid "{{4D8C2E61-7A3B-4F0E-9C15-2B6E8A1D3F47}"
+; Only used in [Code], where a brace is not doubled as it is in the sections.
+#define Clsid "{4D8C2E61-7A3B-4F0E-9C15-2B6E8A1D3F47}"
 ; The package keeps its first name so upgrades replace it instead of adding a second one.
 #define PackageName "Iris.ImageConverter"
 
@@ -134,6 +135,8 @@ begin
   for I := 0 to GetArrayLength(Extensions) - 1 do
     RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Classes\SystemFileAssociations\' + Extensions[I] + '\shell\' + VerbKey);
   RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Classes\CLSID\{#Clsid}');
+  // Up to 2.0.0 the key was written with a doubled brace.
+  RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Classes\CLSID\{{#Clsid}');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
