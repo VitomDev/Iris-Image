@@ -220,6 +220,9 @@ bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
     if (movieScale == 0) return false;
     // Fragmented files keep the times of the frames next to them.
     const bool fragmented = FindBox(movie, Type("mvex")).data != nullptr;
+    Box videoTables;  // Of the last video track: a file can have many, and each be huge.
+    uint32_t videoScale = 0;
+    size_t videoTrack = 0;
     ForEachBox(movie, [&](uint32_t type, Box box) {
         if (type != Type("trak")) return;
         const Box edits = FindBox(box, Type("edts"));
@@ -234,11 +237,14 @@ bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
         MovTrack track;
         track.video = kind == Type("vide");
         ReadEdits(FindBox(edits, Type("elst")), movieScale, scale, track);
-        if (track.video && !fragmented) {
-            ReadFrameTimes(FindBox(FindBox(media, Type("minf")), Type("stbl")), scale, track);
+        if (track.video) {
+            videoTables = FindBox(FindBox(media, Type("minf")), Type("stbl"));
+            videoScale = scale;
+            videoTrack = index.tracks.size();
         }
         index.tracks.push_back(std::move(track));
     });
+    if (videoScale != 0 && !fragmented) ReadFrameTimes(videoTables, videoScale, index.tracks[videoTrack]);
     return true;
 }
 

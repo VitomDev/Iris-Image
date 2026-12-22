@@ -1588,6 +1588,38 @@ TEST(DamagedMovIndexesAreRejected) {
     CHECK(!iris::ReadMovIndex(dir / L"missing.mp4", index));
 }
 
+TEST(OnlyTheVideoThatIsUsedIsMeasured) {
+    // A small file can have many tracks and say that each has millions of frames.
+    auto box = [](const char* type, const std::vector<BYTE>& data) {
+        std::vector<BYTE> bytes = BigEndian(data.size() + 8, 4);
+        bytes.insert(bytes.end(), type, type + 4);
+        Append(bytes, data);
+        return bytes;
+    };
+    auto join = [](std::vector<std::vector<BYTE>> parts) {
+        std::vector<BYTE> bytes;
+        for (const std::vector<BYTE>& part : parts) Append(bytes, part);
+        return bytes;
+    };
+    const std::vector<BYTE> scale = join({std::vector<BYTE>(12), BigEndian(600, 4), std::vector<BYTE>(8)});
+    auto video = [&](uint32_t frames) {
+        const std::vector<BYTE> times = box("stts", join({BigEndian(1, 8), BigEndian(frames, 4), BigEndian(20, 4)}));
+        const std::vector<BYTE> handler = join({std::vector<BYTE>(8), {'v', 'i', 'd', 'e'}, std::vector<BYTE>(13)});
+        return box("trak", box("mdia", join({box("mdhd", scale), box("hdlr", handler),
+                                             box("minf", box("stbl", times))})));
+    };
+    std::vector<BYTE> movie = box("mvhd", scale);
+    for (int i = 0; i < 40; ++i) Append(movie, video(19999999));
+    Append(movie, video(7));
+    const std::vector<BYTE> file = join({box("ftyp", {'q', 't', ' ', ' ', 0, 0, 0, 0}), box("moov", movie)});
+    TempDir dir;
+    WriteBytes(dir / L"many.mov", file.data(), file.size());
+    iris::MovIndex index;
+    CHECK(iris::ReadMovIndex(dir / L"many.mov", index) && index.tracks.size() == 41);
+    for (size_t i = 0; i < 40; ++i) CHECK(index.tracks[i].frameTimes.empty());
+    CHECK(index.tracks.back().frameTimes.size() == 7);
+}
+
 TEST(AudioOfTransportStreamsIsFound) {
     TempDir dir;
     auto packet = [](int pid, std::vector<BYTE> section) {
