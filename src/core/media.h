@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "formats.h"
 
@@ -28,6 +29,19 @@ inline constexpr UINT32 kAudioBytesPerSecond = 192000 / 8;  // 192 kbps AAC and 
 inline constexpr UINT kGifMaxSide = 480;
 inline constexpr UINT kGifFramesPerSecond = 10;
 inline constexpr LONGLONG kGifMaxDuration = 60LL * 10000000;  // 100 ns units.
+
+struct FrameRate {
+    UINT32 numerator = 30;
+    UINT32 denominator = 1;
+};
+
+// Picks the frame rate of the converted video, which must match the frames: the
+// reader drops or repeats frames to reach it. The rate Media Foundation reports
+// can be half the real one (most MKV and WebM files: it halves DefaultDuration
+// when the file does not say the video is progressive) or always 30 (WMV files
+// that do not store it), so it is checked against samples: the times, in 100 ns
+// units, of consecutive frames in one or more places of the video.
+FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>> samples);
 
 // Converts a video or audio file with Media Foundation into the stream:
 //  - MP4: H.264 video and AAC audio, at the source size (up to 4K).

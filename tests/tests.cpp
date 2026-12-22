@@ -1087,6 +1087,52 @@ TEST(RotatedVideosComeOutUpright) {
     CHECK(info.width == 120 && info.height == 160 && info.rotation == 0);
 }
 
+// Times of frames at a steady rate, rounded to milliseconds as MKV files do.
+std::vector<LONGLONG> FrameTimes(double rate, int count, bool milliseconds = true) {
+    std::vector<LONGLONG> times;
+    for (int i = 0; i < count; ++i) {
+        times.push_back(milliseconds ? std::llround(i * 1000 / rate) * 10000 : std::llround(i * kSecond / rate));
+    }
+    return times;
+}
+
+TEST(FrameRateMatchesTheFrames) {
+    auto choose = [](iris::FrameRate reported, std::vector<std::vector<LONGLONG>> samples) {
+        const iris::FrameRate rate = iris::ChooseFrameRate(reported, std::move(samples));
+        return static_cast<double>(rate.numerator) / rate.denominator;
+    };
+    const double ntsc = 1000 / 1001.0;
+    // Right as reported: nothing changes, not even the way it is written.
+    const iris::FrameRate same = iris::ChooseFrameRate({10000000, 417083}, {FrameTimes(24 * ntsc, 240, false)});
+    CHECK(same.numerator == 10000000 && same.denominator == 417083);
+    CHECK(Near(choose({2500000, 17361}, {FrameTimes(144, 240, false)}), 144.0, 0.01));
+    CHECK(choose({165, 1}, {FrameTimes(165, 240, false)}) == 165.0);
+    // MKV and WebM: reported as half.
+    CHECK(choose({3000003000, 100000000}, {FrameTimes(60, 240)}) == 60.00006);
+    CHECK(choose({125, 10}, {FrameTimes(25, 240)}) == 25.0);
+    CHECK(Near(choose({1198802156, 100000000}, {FrameTimes(24 * ntsc, 240)}), 24 * ntsc, 0.0001));
+    // WMV: reported as 30.
+    CHECK(choose({30, 1}, {FrameTimes(25, 240)}) == 25.0);
+    CHECK(choose({30, 1}, {FrameTimes(60, 240)}) == 60.0);
+    CHECK(choose({30, 1}, {FrameTimes(24 * ntsc, 240)}) == 24000 / 1001.0);
+    // Slow motion is divided evenly to a rate encoders accept.
+    CHECK(choose({240, 1}, {FrameTimes(240, 240, false)}) == 120.0);
+    CHECK(choose({180, 1}, {FrameTimes(180, 240, false)}) == 90.0);
+    CHECK(choose({300, 1}, {FrameTimes(300, 240, false)}) == 150.0);
+    CHECK(choose({480, 1}, {}) == 160.0);
+    // Variable rate: the fast parts decide, wherever they are, and frames stored out of order do not matter.
+    std::vector<LONGLONG> dropped = FrameTimes(60, 240);
+    for (size_t i = dropped.size() - 1; i > 0; --i) {
+        if (i % 7 == 3 || i % 11 == 5) dropped.erase(dropped.begin() + static_cast<ptrdiff_t>(i));
+    }
+    for (size_t i = 4; i < dropped.size(); i += 4) std::swap(dropped[i], dropped[i - 2]);
+    CHECK(choose({62500, 1473}, {dropped}) == 60.0);
+    CHECK(choose({30, 1}, {FrameTimes(5, 240), FrameTimes(60, 120), FrameTimes(60, 120)}) == 60.0);
+    // Too little to tell.
+    CHECK(choose({30, 1}, {}) == 30.0);
+    CHECK(choose({30, 1}, {{0, 0, 0}}) == 30.0);
+}
+
 TEST(LongVideoToGifFails) {
     TempDir dir;
     VideoSpec spec;

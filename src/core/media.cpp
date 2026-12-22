@@ -70,7 +70,111 @@ struct Source {
     UINT32 channels = 0;
 };
 
-HRESULT OpenSource(const std::wstring& path, Source& source) {
+// Times of the next compressed frames, read without decoding them.
+std::vector<LONGLONG> ReadFrameTimes(IMFSourceReader* reader, DWORD stream, size_t frames) {
+    std::vector<LONGLONG> times;
+    for (size_t reads = 0; times.size() < frames && reads < frames * 4; ++reads) {
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        ComPtr<IMFSample> sample;
+        if (FAILED(reader->ReadSample(stream, 0, nullptr, &flags, &time, &sample))) break;
+        if (sample) times.push_back(time);
+        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) break;
+    }
+    return times;
+}
+
+// Reads frame times from a few places of the video, with a reader of its own.
+std::vector<std::vector<LONGLONG>> SampleFrameTimes(const std::wstring& path, const Source& source) {
+    constexpr size_t kFrames = 240;
+    std::vector<std::vector<LONGLONG>> samples;
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)) ||
+        FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
+        FAILED(reader->SetStreamSelection(source.videoStream, TRUE))) {
+        return samples;
+    }
+    samples.push_back(ReadFrameTimes(reader.Get(), source.videoStream, kFrames));
+    // The beginning may not be typical (a still screen recording): look further on too.
+    for (int third = 1; third <= 2 && source.duration > 20 * kSecond; ++third) {
+        PROPVARIANT position;
+        PropVariantInit(&position);
+        position.vt = VT_I8;
+        position.hVal.QuadPart = source.duration * third / 3;
+        if (FAILED(reader->SetCurrentPosition(GUID_NULL, position))) break;
+        samples.push_back(ReadFrameTimes(reader.Get(), source.videoStream, kFrames / 2));
+    }
+    return samples;
+}
+
+// The rate the frames themselves show, or the reported one if it is right.
+FrameRate MeasureFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>> samples) {
+    constexpr LONGLONG kRounding = kSecond / 1000;  // MKV, WebM and WMV store whole milliseconds.
+    constexpr double kCommonRates[] = {10, 12, 12.5, 15, 20, 24000 / 1001.0, 24, 25, 30000 / 1001.0, 30, 48, 50,
+                                       60000 / 1001.0, 60, 72, 75, 90, 100, 120000 / 1001.0, 120, 144, 165, 240};
+
+    std::vector<LONGLONG> gaps;
+    double fastest = 0.0;  // Highest rate that several frames in a row have kept.
+    for (std::vector<LONGLONG>& times : samples) {
+        if (times.size() < 2) continue;
+        std::sort(times.begin(), times.end());  // Compressed frames are not stored in the order they are shown.
+        for (size_t i = 1; i < times.size(); ++i) {
+            if (times[i] > times[i - 1]) gaps.push_back(times[i] - times[i - 1]);
+        }
+        const size_t run = std::min<size_t>(8, times.size() - 1);
+        for (size_t i = run; i < times.size(); ++i) {
+            const LONGLONG span = times[i] - times[i - run];
+            if (span > 0) fastest = std::max(fastest, static_cast<double>(run) * kSecond / span);
+        }
+    }
+    if (gaps.size() < 2) return reported;
+
+    // With a variable rate the closer frames set the pace, so that none is lost;
+    // the longer gaps are filled by repeating a frame. Averaging the gaps around
+    // that pace removes the rounding of the times.
+    std::sort(gaps.begin(), gaps.end());
+    const LONGLONG shortGap = gaps[gaps.size() / 5];
+    const LONGLONG margin = std::max(shortGap / 4, kRounding * 3 / 2);
+    LONGLONG similarSpan = 0;
+    size_t similar = 0;
+    for (const LONGLONG gap : gaps) {
+        if (gap < shortGap - margin || gap > shortGap + margin) continue;
+        similarSpan += gap;
+        ++similar;
+    }
+    const bool steady = similar * 10 >= gaps.size() * 9;
+    double rate = static_cast<double>(similar) * kSecond / similarSpan;
+    // Pairs of frames with almost the same time are not a frame rate.
+    if (!steady) rate = std::min(rate, 1.5 * fastest);
+
+    const double reportedRate = static_cast<double>(reported.numerator) / reported.denominator;
+    const double tolerance = steady ? 0.0005 + static_cast<double>(kRounding) / similarSpan : 0.05;
+    if (std::abs(rate - 2 * reportedRate) <= 2 * reportedRate * tolerance) {
+        if (reported.denominator % 2 == 0) return {reported.numerator, reported.denominator / 2};
+        if (reported.numerator <= std::numeric_limits<UINT32>::max() / 2) {
+            return {reported.numerator * 2, reported.denominator};
+        }
+    }
+    double bestDistance = rate * tolerance;
+    double best = rate;
+    for (const double common : kCommonRates) {
+        if (std::abs(rate - common) <= bestDistance) {
+            best = common;
+            bestDistance = std::abs(rate - common);
+        }
+    }
+    // A reported rate about right is exact, and a higher one loses nothing: only
+    // 30, which also stands for "unknown", and absurd rates are lowered.
+    const bool doubtful = (reported.numerator == 30 && reported.denominator == 1 && steady) || reportedRate > 240.0;
+    if (best <= reportedRate * 1.03 && !(doubtful && best < reportedRate * 0.97)) return reported;
+    // Exact for the NTSC rates (24000/1001...) and to the thousandth for the rest.
+    const double ntsc = best * 1001 / 1000;
+    const bool isNtsc = std::abs(ntsc - std::round(ntsc)) < 1e-6;
+    return {static_cast<UINT32>(std::lround(std::clamp(isNtsc ? ntsc : best, 1.0, 1000.0) * 1000)),
+            isNtsc ? 1001u : 1000u};
+}
+
+HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
     ComPtr<IMFAttributes> attributes;
     HRESULT hr = MFCreateAttributes(&attributes, 1);
     // Lets the reader convert, deinterlace and scale video to the type asked for.
@@ -110,7 +214,7 @@ HRESULT OpenSource(const std::wstring& path, Source& source) {
             UINT32 numerator = 0;
             UINT32 denominator = 0;
             if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) &&
-                numerator > 0 && denominator > 0 && numerator / denominator <= 240) {
+                numerator > 0 && denominator > 0 && numerator / denominator <= 1000) {
                 source.rateNumerator = numerator;
                 source.rateDenominator = denominator;
             }
@@ -126,6 +230,12 @@ HRESULT OpenSource(const std::wstring& path, Source& source) {
             if (source.sampleRate < 8000 || source.sampleRate > 192000) source.sampleRate = 48000;
             if (source.channels == 0) source.channels = 2;
         }
+    }
+    if (useVideo && source.videoStream != kNoStream) {
+        const FrameRate rate = ChooseFrameRate({source.rateNumerator, source.rateDenominator},
+                                               SampleFrameTimes(path, source));
+        source.rateNumerator = rate.numerator;
+        source.rateDenominator = rate.denominator;
     }
     return source.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
 }
@@ -625,12 +735,22 @@ bool SameFrame(IWICBitmap* a, IWICBitmap* b) {
 
 }  // namespace
 
+FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>> samples) {
+    // Encoders reject 172 frames per second and more. Slow-motion videos keep one
+    // of every two, three... frames, so that motion stays even.
+    constexpr double kMaxFrameRate = 171.5;
+    FrameRate rate = MeasureFrameRate(reported, std::move(samples));
+    rate.denominator *= static_cast<UINT32>(
+        std::max(1.0, std::ceil(static_cast<double>(rate.numerator) / rate.denominator / kMaxFrameRate)));
+    return rate;
+}
+
 HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* output,
                      const MediaProgress& progress) {
     MediaFoundation mediaFoundation;
     if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
     Source source;
-    HRESULT hr = OpenSource(sourcePath, source);
+    HRESULT hr = OpenSource(sourcePath, target == Format::Mp4, source);
     if (FAILED(hr)) return hr;
 
     WriterPlan plan;
@@ -664,7 +784,7 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
         progress.Report(0.0);
         Source retry;
         hr = ResetStream(output);
-        if (SUCCEEDED(hr)) hr = OpenSource(sourcePath, retry);
+        if (SUCCEEDED(hr)) hr = OpenSource(sourcePath, true, retry);
         if (SUCCEEDED(hr)) hr = Transcode(retry, plan, output, false, progress);
     }
     return hr;
@@ -675,7 +795,7 @@ HRESULT ConvertVideoToGif(IWICImagingFactory* factory, const std::wstring& sourc
     MediaFoundation mediaFoundation;
     if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
     Source source;
-    HRESULT hr = OpenSource(sourcePath, source);
+    HRESULT hr = OpenSource(sourcePath, true, source);
     if (FAILED(hr)) return hr;
     if (source.videoStream == kNoStream) return kErrorNoVideo;
     if (source.duration > kGifMaxDuration + kGifDurationSlack) return kErrorTooLongForGif;
