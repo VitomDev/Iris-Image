@@ -1620,33 +1620,211 @@ TEST(OnlyTheVideoThatIsUsedIsMeasured) {
     CHECK(index.tracks.back().frameTimes.size() == 7);
 }
 
+// CRC-32 of the tables of a transport stream.
+uint32_t TransportChecksum(const std::vector<BYTE>& data) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (const BYTE byte : data) {
+        for (int bit = 7; bit >= 0; --bit) {
+            const bool flip = (crc >> 31 ^ (byte >> bit & 1)) != 0;
+            crc = crc << 1 ^ (flip ? 0x04C11DB7 : 0);
+        }
+    }
+    return crc;
+}
+
+constexpr int kMapPid = 0x1000;
+constexpr int kAudioPid = 0x101;
+
+// Writes a transport stream with one audio track, listed with the given type (0:
+// not listed), and optionally the 4-byte times that M2TS files put before each packet.
+void MakeTransportStream(const std::wstring& path, bool blurayTimes, BYTE type,
+                         const std::vector<std::vector<BYTE>>& frames, int samplesPerFrame,
+                         const std::vector<BYTE>& descriptors = {}) {
+    std::vector<BYTE> file;
+    BYTE counters[3] = {};
+    // Splits a table or an audio frame into packets, with padding before the end.
+    auto add = [&](int pid, BYTE& counter, const std::vector<BYTE>& data, int64_t clock) {
+        for (size_t at = 0; at < data.size();) {
+            std::vector<BYTE> extra;  // The adaptation field, without its size.
+            if (at == 0 && clock >= 0) {
+                extra = {0x10};
+                Append(extra, BigEndian(static_cast<uint64_t>(clock) << 15 | 0x7E00, 6));
+            }
+            size_t space = 184 - (extra.empty() ? 0 : extra.size() + 1);
+            const size_t size = std::min(space, data.size() - at);
+            const bool field = !extra.empty() || size < space;
+            if (size < space && extra.empty()) {
+                --space;
+                if (size < space) extra.push_back(0), --space;
+            }
+            extra.resize(extra.size() + (space - size), 0xFF);
+            if (blurayTimes) Append(file, {0, 0, 0, 0});
+            Append(file, {0x47, static_cast<BYTE>((at == 0 ? 0x40 : 0) | pid >> 8), static_cast<BYTE>(pid),
+                          static_cast<BYTE>((field ? 0x30 : 0x10) | (counter++ & 15))});
+            if (field) file.push_back(static_cast<BYTE>(extra.size()));
+            Append(file, extra);
+            file.insert(file.end(), data.begin() + static_cast<ptrdiff_t>(at),
+                        data.begin() + static_cast<ptrdiff_t>(at + size));
+            at += size;
+        }
+    };
+    auto table = [](std::vector<BYTE> section) {
+        section[2] = static_cast<BYTE>(section.size() - 3 + 4);  // The length counts the checksum.
+        Append(section, BigEndian(TransportChecksum(section), 4));
+        section.insert(section.begin(), 0);
+        section.resize(184, 0xFF);
+        return section;
+    };
+    std::vector<BYTE> map = {2, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 1, 0xF0, 0};
+    if (type) {
+        Append(map, {type, 0xE1, 1, 0xF0, static_cast<BYTE>(descriptors.size())});
+        Append(map, descriptors);
+    }
+    for (size_t i = 0; i < std::max<size_t>(frames.size(), 5); ++i) {
+        if (i % 10 == 0) {
+            add(0, counters[0], table({0, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0}), -1);
+            add(kMapPid, counters[1], table(map), -1);
+        }
+        if (i >= frames.size()) continue;
+        const int64_t time = 90000 + static_cast<int64_t>(i) * samplesPerFrame * 90000 / 48000;
+        std::vector<BYTE> pes = {0, 0, 1, 0xC0};
+        Append(pes, BigEndian(frames[i].size() + 8, 2));
+        Append(pes, {0x80, 0x80, 5, static_cast<BYTE>(0x21 | (time >> 29 & 14))});
+        Append(pes, BigEndian((time >> 15 & 0x7FFF) << 1 | 1, 2));
+        Append(pes, BigEndian((time & 0x7FFF) << 1 | 1, 2));
+        Append(pes, frames[i]);
+        add(kAudioPid, counters[2], pes, time - 9000);
+    }
+    while (file.size() < 192 * 5) {
+        if (blurayTimes) Append(file, {0, 0, 0, 0});
+        Append(file, {0x47, 0x1F, 0xFF, 0x10});
+        file.resize(file.size() + 184, 0xFF);
+    }
+    WriteBytes(path, file.data(), file.size());
+}
+
+// The compressed frames of an audio file.
+std::vector<std::vector<BYTE>> CompressedFrames(const std::wstring& path) {
+    MediaFoundationScope mediaFoundation;
+    ComPtr<IMFSourceReader> reader;
+    CHECK_HR(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader));
+    std::vector<std::vector<BYTE>> frames;
+    for (;;) {
+        DWORD flags = 0;
+        ComPtr<IMFSample> sample;
+        CHECK_HR(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags,
+                                    nullptr, &sample));
+        if (sample) {
+            ComPtr<IMFMediaBuffer> buffer;
+            BYTE* data = nullptr;
+            DWORD size = 0;
+            CHECK_HR(sample->ConvertToContiguousBuffer(&buffer));
+            CHECK_HR(buffer->Lock(&data, nullptr, &size));
+            frames.emplace_back(data, data + size);
+            buffer->Unlock();
+        }
+        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) return frames;
+    }
+}
+
 TEST(AudioOfTransportStreamsIsFound) {
     TempDir dir;
-    auto packet = [](int pid, std::vector<BYTE> section) {
-        section[2] = static_cast<BYTE>(section.size() - 3 + 4);  // The length counts the checksum.
-        std::vector<BYTE> bytes = {0x47, static_cast<BYTE>(0x40 | pid >> 8), static_cast<BYTE>(pid), 0x10, 0};
-        Append(bytes, section);
-        bytes.resize(188, 0xFF);
-        return bytes;
+    const std::vector<std::vector<BYTE>> aac(12, {0xFF, 0xF1, 0x4C, 0x80, 1, 2, 3});
+    const std::vector<std::vector<BYTE>> mpeg(12, {0xFF, 0xFB, 0x94, 0x64, 1, 2, 3});
+    auto read = [&](bool blurayTimes, BYTE type, const std::vector<std::vector<BYTE>>& frames,
+                    const std::vector<BYTE>& descriptors = {}) {
+        MakeTransportStream(dir / L"clip.m2ts", blurayTimes, type, frames, 1024, descriptors);
+        iris::TransportStream stream;
+        CHECK(iris::ReadTransportStream(dir / L"clip.m2ts", stream));
+        CHECK(stream.packetStep == (blurayTimes ? 192u : 188u) && stream.packetStart == (blurayTimes ? 4u : 0u));
+        return stream;
     };
-    for (const bool blurayTimes : {false, true}) {
-        for (const BYTE audioType : {BYTE{0x0F}, BYTE{0x81}, BYTE{0}}) {
-            std::vector<BYTE> map = {2, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, 0x1B, 0xE1, 0, 0xF0, 0};
-            if (audioType) Append(map, {audioType, 0xE1, 1, 0xF0, 0});
-            const std::vector<BYTE> packets[] = {
-                packet(0, {0, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0}), packet(0x1000, map),
-                packet(0x1FFF, {0, 0, 0}), packet(0x1FFF, {0, 0, 0}), packet(0x1FFF, {0, 0, 0})};
-            std::vector<BYTE> file;
-            for (const std::vector<BYTE>& bytes : packets) {
-                if (blurayTimes) Append(file, {0, 0, 0, 0});
-                Append(file, bytes);
-            }
-            WriteBytes(dir / L"clip.m2ts", file.data(), file.size());
-            CHECK(iris::TransportStreamHasAudio(dir / L"clip.m2ts") == (audioType != 0));
+    for (const bool times : {false, true}) {
+        CHECK(!read(times, 0, {}).audio);
+        CHECK(read(times, 0x0F, {}).audio);
+        CHECK(read(times, 0x81, {}).audio);
+        CHECK(read(times, 0x0F, aac).hiddenAacPid == -1);  // Listed as it should be.
+        // Private data: subtitles, or audio that only its own packets or a descriptor tell about.
+        CHECK(!read(times, 0x06, {}).audio);
+        CHECK(read(times, 0x06, {}, {0x05, 4, 'O', 'p', 'u', 's'}).audio);
+        CHECK(read(times, 0x06, mpeg).audio);
+        CHECK(read(times, 0x06, mpeg).hiddenAacPid == -1);
+        const iris::TransportStream hidden = read(times, 0x06, aac);
+        CHECK(hidden.audio && hidden.hiddenAacPid == kAudioPid && hidden.mapPid == kMapPid);
+
+        // Seen through ShowHiddenAac, the file is the one that lists it well.
+        std::vector<BYTE> shown = ReadBytes(dir / L"clip.m2ts");
+        MakeTransportStream(dir / L"listed.m2ts", times, 0x0F, aac, 1024);
+        for (size_t at = static_cast<size_t>(hidden.packetStart); at + 188 <= shown.size(); at += hidden.packetStep) {
+            BYTE packet[iris::kTransportPacketSize];
+            std::memcpy(packet, shown.data() + at, sizeof(packet));
+            iris::ShowHiddenAac(hidden, packet);
+            std::memcpy(shown.data() + at, packet, sizeof(packet));
+        }
+        CHECK(shown == ReadBytes(dir / L"listed.m2ts"));
+    }
+
+    // Damaged files: nothing outside the packets is read, and a damaged list stays as it is.
+    read(false, 0x06, aac);
+    const std::vector<BYTE> good = ReadBytes(dir / L"clip.m2ts");
+    const iris::TransportStream stream = read(false, 0x06, aac);
+    for (size_t at = 1; at < 188 * 3; ++at) {
+        for (const BYTE value : {BYTE{0}, BYTE{0xFF}}) {
+            std::vector<BYTE> bad = good;
+            if (bad[at] == value) continue;
+            bad[at] = value;
+            WriteBytes(dir / L"bad.m2ts", bad.data(), bad.size());
+            iris::TransportStream ignored;
+            iris::ReadTransportStream(dir / L"bad.m2ts", ignored);
+            BYTE packet[iris::kTransportPacketSize];
+            std::memcpy(packet, bad.data() + 188, sizeof(packet));
+            iris::ShowHiddenAac(stream, packet);
+            if (at >= 188 + 5 && at < 188 + 5 + 21) CHECK(std::memcmp(packet, bad.data() + 188, sizeof(packet)) == 0);
         }
     }
     MakeVideo(dir / L"clip.mp4", {.frames = 5});
-    CHECK(!iris::TransportStreamHasAudio(dir / L"clip.mp4"));
+    iris::TransportStream none;
+    CHECK(!iris::ReadTransportStream(dir / L"clip.mp4", none) && !none.audio);
+}
+
+TEST(AudioOfTransportStreamsIsConverted) {
+    TempDir dir;
+    MakeWav(dir / L"tone.wav", 48000, 2, 48000 * 2);
+    CHECK(Convert(dir / L"tone.wav", Format::M4a).outcome == Outcome::Converted);
+    CHECK(Convert(dir / L"tone.wav", Format::Mp3).outcome == Outcome::Converted);
+    std::vector<std::vector<BYTE>> aac = CompressedFrames(dir / L"tone.m4a");
+    for (std::vector<BYTE>& frame : aac) {
+        const size_t size = frame.size() + 7;
+        const std::vector<BYTE> header = {0xFF, 0xF1, 0x4C, static_cast<BYTE>(0x80 | size >> 11),
+                                          static_cast<BYTE>(size >> 3), static_cast<BYTE>(size << 5 | 0x1F), 0xFC};
+        frame.insert(frame.begin(), header.begin(), header.end());
+    }
+    // AAC, also where it is listed as private data.
+    for (const BYTE type : {BYTE{0x0F}, BYTE{0x06}}) {
+        for (const bool times : {false, true}) {
+            const std::wstring name = (type == 6 ? L"hidden" : L"listed") + std::wstring(times ? L"192" : L"188");
+            MakeTransportStream(dir / (name + L".m2ts").c_str(), times, type, aac, 1024);
+            CHECK(Convert(dir / (name + L".m2ts").c_str(), Format::Wav).outcome == Outcome::Converted);
+            CHECK(Near(Probe(dir / (name + L".wav").c_str()).seconds, 2.0, 0.1));
+        }
+    }
+    CHECK(ReadBytes(dir / L"hidden192.wav") == ReadBytes(dir / L"listed192.wav"));
+
+    // MP3 listed as AAC: Windows offers the track and then gives nothing. That is not
+    // a converted file.
+    MakeTransportStream(dir / L"empty.mts", false, 0x0F, CompressedFrames(dir / L"tone.mp3"), 1152);
+    CHECK(Probe(dir / L"empty.mts").audio);
+    for (const Format format : {Format::Wav, Format::M4a, Format::Mp3}) {
+        const iris::FileResult empty = Convert(dir / L"empty.mts", format);
+        CHECK(empty.outcome == Outcome::Failed && empty.error == iris::kErrorUnreadableAudio);
+    }
+    // Silence and very short sounds are sound.
+    MakeWav(dir / L"short.wav", 48000, 2, 100);
+    CHECK(Convert(dir / L"short.wav", Format::M4a).outcome == Outcome::Converted);
+    std::vector<BYTE> silence = ReadBytes(dir / L"tone.wav");
+    std::fill(silence.begin() + 44, silence.end(), BYTE{0});
+    WriteBytes(dir / L"silence.wav", silence.data(), silence.size());
+    CHECK(Convert(dir / L"silence.wav", Format::Mp3).outcome == Outcome::Converted);
 }
 
 // A memory stream whose nth write fails once, like a disk that is full for a moment.

@@ -112,6 +112,15 @@ private:
     ComPtr<IMFSample> sample_;
 };
 
+// What is changed in a file, only as the reader sees it, for Media Foundation to
+// read it well.
+struct FileView {
+    std::vector<ULONGLONG> editLists;  // MOV and MP4: where the type of each "edts" box is, to hide them.
+    TransportStream transport;         // MTS, M2TS and TS: with an AAC track to show, maybe.
+
+    bool changed() const { return !editLists.empty() || transport.hiddenAacPid >= 0; }
+};
+
 struct Source {
     Source() = default;
     // Releasing a reader waits for its decoders. One that is stuck would never
@@ -125,7 +134,7 @@ struct Source {
     ComPtr<IMFSourceReader> reader;
     ComPtr<SampleReader> samples;  // What "reader" gives its samples to.
     LONGLONG duration = 0;  // 0 when unknown.
-    std::vector<ULONGLONG> editLists;  // MOV and MP4: hidden from the reader.
+    FileView view;
 
     DWORD videoStream = kNoStream;
     // Frame size as shown, after the rotation stored in the file (phones record
@@ -146,6 +155,7 @@ struct Source {
     UINT32 channels = 0;
     std::vector<Edit> audioEdits;
     bool unreadableAudio = false;  // There is audio, but Windows cannot read it.
+    bool audioRead = false;        // Some sound, even if silent, has come out of the decoder.
 };
 
 // Remembers the first failure of the output file. Media Foundation writes in the
@@ -204,13 +214,12 @@ private:
     std::atomic<HRESULT> failure_{S_OK};
 };
 
-// The file of a MOV or MP4 video with its edit lists hidden. Media Foundation
-// follows only some of them, and gets most of those wrong; without them it always
-// gives the tracks as they are stored, and the edits are applied here.
-class EditlessStream final : public CheckedStream {
+// A video file with the changes of its view. Media Foundation follows only some
+// edit lists of MOV and MP4 files, and gets most of those wrong; without them it
+// always gives the tracks as they are stored, and the edits are applied here.
+class ViewStream final : public CheckedStream {
 public:
-    EditlessStream(IStream* file, std::vector<ULONGLONG> editLists)
-        : CheckedStream(file), editLists_(std::move(editLists)) {}
+    ViewStream(IStream* file, const FileView& view) : CheckedStream(file), view_(view) {}
 
     IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override {
         ULARGE_INTEGER position{};
@@ -219,32 +228,67 @@ public:
         if (SUCCEEDED(hr)) hr = stream_->Read(data, size, &count);
         if (read) *read = count;
         static constexpr char kUnused[] = {'f', 'r', 'e', 'e'};
-        for (const ULONGLONG at : editLists_) {
+        for (const ULONGLONG at : view_.editLists) {
             for (ULONGLONG i = 0; i < sizeof(kUnused); ++i) {
                 const ULONGLONG byte = at + i - position.QuadPart;  // Huge when before the position.
                 if (byte < count) static_cast<char*>(data)[byte] = kUnused[i];
             }
         }
+        if (SUCCEEDED(hr) && count > 0 && view_.transport.hiddenAacPid >= 0) {
+            hr = ShowAac(static_cast<BYTE*>(data), position.QuadPart, count);
+        }
         return hr;
     }
 
 private:
-    std::vector<ULONGLONG> editLists_;  // Where the type of each "edts" box is.
+    // Changes the packets that are, at least in part, among the bytes just read.
+    HRESULT ShowAac(BYTE* data, ULONGLONG position, ULONG count) {
+        const TransportStream& transport = view_.transport;
+        const ULONGLONG end = position + count;
+        ULONGLONG at = transport.packetStart;
+        if (position > at) at += (position - at) / transport.packetStep * transport.packetStep;
+        bool moved = false;
+        for (; at < end; at += transport.packetStep) {
+            BYTE packet[kTransportPacketSize];
+            const ULONGLONG from = std::max(at, position);
+            const ULONGLONG to = std::min(at + sizeof(packet), end);
+            if (from >= to) continue;
+            if (to - from == sizeof(packet)) {
+                std::memcpy(packet, data + (at - position), sizeof(packet));
+            } else {
+                LARGE_INTEGER start{};
+                start.QuadPart = static_cast<LONGLONG>(at);
+                ULONG read = 0;
+                moved = true;
+                HRESULT hr = stream_->Seek(start, STREAM_SEEK_SET, nullptr);
+                if (SUCCEEDED(hr)) hr = stream_->Read(packet, sizeof(packet), &read);
+                if (FAILED(hr)) return hr;
+                if (read < sizeof(packet)) continue;  // The file is cut there.
+            }
+            ShowHiddenAac(transport, packet);
+            std::memcpy(data + (from - position), packet + (from - at), static_cast<size_t>(to - from));
+        }
+        LARGE_INTEGER next{};
+        next.QuadPart = static_cast<LONGLONG>(end);
+        return moved ? stream_->Seek(next, STREAM_SEEK_SET, nullptr) : S_OK;
+    }
+
+    const FileView view_;
 };
 
 // Media Foundation does not take the \\?\ prefix in a URL, so files with a long
 // path are opened here and handed over as a stream, with their name because the
 // extension helps to recognize the format.
-HRESULT CreateReader(const std::wstring& path, const std::vector<ULONGLONG>& editLists, IMFAttributes* attributes,
+HRESULT CreateReader(const std::wstring& path, const FileView& view, IMFAttributes* attributes,
                      ComPtr<IMFSourceReader>& reader) {
     const std::wstring apiPath = ToApiPath(path);
-    if (apiPath == path && editLists.empty()) {
+    if (apiPath == path && !view.changed()) {
         return MFCreateSourceReaderFromURL(path.c_str(), attributes, &reader);
     }
     ComPtr<IMFByteStream> stream;
     ComPtr<IMFAttributes> origin;
     HRESULT hr = S_OK;
-    if (editLists.empty()) {
+    if (!view.changed()) {
         hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, apiPath.c_str(),
                           &stream);
     } else {
@@ -252,8 +296,8 @@ HRESULT CreateReader(const std::wstring& path, const std::vector<ULONGLONG>& edi
         hr = SHCreateStreamOnFileEx(apiPath.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE,
                                     nullptr, &file);
         if (FAILED(hr)) return hr;
-        const ComPtr<EditlessStream> editless = Microsoft::WRL::Make<EditlessStream>(file.Get(), editLists);
-        hr = editless ? MFCreateMFByteStreamOnStream(editless.Get(), &stream) : E_OUTOFMEMORY;
+        const ComPtr<ViewStream> changed = Microsoft::WRL::Make<ViewStream>(file.Get(), view);
+        hr = changed ? MFCreateMFByteStreamOnStream(changed.Get(), &stream) : E_OUTOFMEMORY;
     }
     if (SUCCEEDED(hr)) hr = stream.As(&origin);
     if (SUCCEEDED(hr)) {
@@ -297,7 +341,7 @@ HRESULT MatchFrameRate(const std::wstring& path, Source& source, const MediaProg
         whole = true;
     } else {
         ComPtr<IMFSourceReader> reader;
-        if (SUCCEEDED(CreateReader(path, source.editLists, nullptr, reader)) &&
+        if (SUCCEEDED(CreateReader(path, source.view, nullptr, reader)) &&
             SUCCEEDED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) &&
             SUCCEEDED(reader->SetStreamSelection(source.videoStream, TRUE))) {
             samples.emplace_back();
@@ -528,7 +572,8 @@ LONGLONG EditedDuration(const std::vector<Edit>& edits, LONGLONG duration) {
 HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Source& source) {
     MovIndex index;
     const bool isMov = ReadMovIndex(path, index);
-    source.editLists = std::move(index.editListOffsets);
+    source.view.editLists = std::move(index.editListOffsets);
+    if (!isMov && useAudio) ReadTransportStream(path, source.view.transport);
     ComPtr<IMFAttributes> attributes;
     source.samples = Microsoft::WRL::Make<SampleReader>();
     if (!source.samples) return E_OUTOFMEMORY;
@@ -536,7 +581,7 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Sourc
     if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, source.samples.Get());
     // Lets the reader convert, deinterlace and scale video to the type asked for.
     if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    if (SUCCEEDED(hr)) hr = CreateReader(path, source.editLists, attributes.Get(), source.reader);
+    if (SUCCEEDED(hr)) hr = CreateReader(path, source.view, attributes.Get(), source.reader);
     if (FAILED(hr)) return hr;
 
     PROPVARIANT duration;
@@ -595,7 +640,7 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Sourc
     if (source.audioStream == kNoStream && useAudio) {
         source.unreadableAudio =
             isMov ? std::ranges::any_of(index.tracks, [](const MovTrack& track) { return !track.video; })
-                  : TransportStreamHasAudio(path);
+                  : source.view.transport.audio;
     }
     if (useVideo) {
         hr = UseTrack(index, true, videoStreams, source.videoEdits, &source.frameTimes);
@@ -694,6 +739,11 @@ HRESULT FindEncodedAudioType(const GUID& subtype, UINT32 sampleRate, UINT32 chan
 
 HRESULT CurrentType(const Source& source, DWORD stream, ComPtr<IMFMediaType>& type) {
     return source.reader->GetCurrentMediaType(stream, &type);
+}
+
+bool HasData(IMFSample* sample) {
+    DWORD size = 0;
+    return sample && SUCCEEDED(sample->GetTotalLength(&size)) && size > 0;
 }
 
 // Splits decoded audio into the pieces that are played, at their times. format
@@ -875,6 +925,7 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
         const DWORD out = isVideo ? videoOut : audioOut;
         if (out == kNoStream) continue;
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) (isVideo ? videoDone : audioDone) = true;
+        if (!isVideo) source.audioRead = source.audioRead || HasData(sample.Get());
         const std::vector<Edit>& edits = isVideo ? source.videoEdits : source.audioEdits;
         if (!edits.empty() && time >= edits.back().to) {  // The rest is cut out.
             // The stream stays selected: turning it off while the reader works ahead
@@ -904,6 +955,7 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
         if (FAILED(hr)) return hr;
         ReportTime(source, progress, time);
     }
+    if (!plan.video && !source.audioRead) return kErrorUnreadableAudio;
     hr = writer->Finalize();
     return FAILED(checked->failure()) ? checked->failure() : hr;
 }
@@ -985,6 +1037,7 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
         hr = source.samples->Read(source.reader.Get(), source.audioStream, progress, stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
+        source.audioRead = source.audioRead || HasData(sample.Get());
         pieces.clear();
         if (sample && source.audioEdits.empty()) {
             pieces.push_back(sample);
@@ -1012,6 +1065,7 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (!source.audioEdits.empty() && time >= source.audioEdits.back().to) break;
     }
+    if (!source.audioRead) return kErrorUnreadableAudio;
     // A data chunk must have an even size; 16-bit samples always do.
     return WriteWavHeader(output, sampleRate, channels, static_cast<UINT32>(dataSize));
 }
@@ -1205,7 +1259,6 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
             plan.container = MFTranscodeContainerType_MPEG4;
             plan.video = true;
             if (source.audioStream != kNoStream) plan.audioSubtype = MFAudioFormat_AAC;
-            if (source.unreadableAudio && warning) *warning = kErrorUnreadableAudio;
             break;
         case Format::M4a:
             plan.container = MFTranscodeContainerType_MPEG4;
@@ -1240,7 +1293,11 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
         retry.rateNumerator = source.rateNumerator;
         retry.rateDenominator = source.rateDenominator;
         if (SUCCEEDED(hr)) hr = Transcode(retry, plan, output, false, progress);
+        source.audioRead = retry.audioRead;
     }
+    // Windows says it can read some tracks and then finds nothing in them.
+    const bool unheard = source.unreadableAudio || (source.audioStream != kNoStream && !source.audioRead);
+    if (SUCCEEDED(hr) && plan.video && unheard && warning) *warning = kErrorUnreadableAudio;
     return hr;
 }
 

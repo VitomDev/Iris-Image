@@ -41,7 +41,23 @@ struct MovIndex {
 // its index cannot be understood.
 bool ReadMovIndex(const std::wstring& path, MovIndex& index);
 
-// True when the file is an MPEG transport stream (MTS, M2TS, TS) with audio.
-bool TransportStreamHasAudio(const std::wstring& path);
+// What an MPEG transport stream (MTS, M2TS, TS) says about its audio.
+struct TransportStream {
+    bool audio = false;
+    // Some programs (ffmpeg in M2TS files) list AAC as private data, and Media
+    // Foundation passes over it. This is where such a track is; -1: there is none,
+    // or some other audio is listed as it should be.
+    int hiddenAacPid = -1;
+    int mapPid = -1;           // Of the packets with the list of tracks.
+    ULONGLONG packetStart = 0;  // Of the first packet in the file.
+    DWORD packetStep = 0;       // From one packet to the next.
+};
+constexpr size_t kTransportPacketSize = 188;
+
+// Reads the beginning of the file. False when it is something else.
+bool ReadTransportStream(const std::wstring& path, TransportStream& stream);
+
+// Lists the hidden AAC track as AAC if this packet has the list of tracks.
+void ShowHiddenAac(const TransportStream& stream, BYTE (&packet)[kTransportPacketSize]);
 
 }  // namespace iris
