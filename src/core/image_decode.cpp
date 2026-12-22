@@ -51,6 +51,15 @@ bool PixelFormatHasAlpha(IWICImagingFactory* factory, REFWICPixelFormatGUID form
     return transparency != FALSE;
 }
 
+// Indexed images (GIF, PNG) keep their transparency in the palette. WIC also
+// reads grayscale PNG files with a transparent shade as indexed.
+bool PaletteHasAlpha(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame) {
+    ComPtr<IWICPalette> palette;
+    BOOL alpha = FALSE;
+    return SUCCEEDED(factory->CreatePalette(&palette)) && SUCCEEDED(frame->CopyPalette(palette.Get())) &&
+           SUCCEEDED(palette->HasAlpha(&alpha)) && alpha;
+}
+
 std::vector<BYTE> ReadRgbProfile(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame) {
     UINT count = 0;
     if (FAILED(frame->GetColorContexts(0, nullptr, &count)) || count == 0) return {};
@@ -228,7 +237,7 @@ HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image
     if (FAILED(frame->GetResolution(&image.dpiX, &image.dpiY))) image.dpiX = image.dpiY = 96.0;
     SanitizeResolution(image.dpiX);
     SanitizeResolution(image.dpiY);
-    image.hasAlpha = PixelFormatHasAlpha(factory, pixelFormat);
+    image.hasAlpha = PixelFormatHasAlpha(factory, pixelFormat) || PaletteHasAlpha(factory, frame.Get());
     image.rgbProfile = ReadRgbProfile(factory, frame.Get());
 
     const WICBitmapTransformOptions transform = OrientationTransform(ReadOrientation(frame.Get()));

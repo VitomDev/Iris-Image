@@ -397,6 +397,39 @@ TEST(AnimatedGifUsesFirstFrame) {
     CHECK(Near(p.At(8, 8), kRed, 40));
 }
 
+TEST(IndexedImagesKeepTransparency) {
+    TempDir dir;
+    // 8-bit grayscale PNG, black (left half) declared transparent and light gray (right half).
+    constexpr BYTE kGrayPng[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xE1, 0x64, 0xE1, 0x57, 0x00, 0x00, 0x00,
+        0x02, 0x74, 0x52, 0x4E, 0x53, 0x00, 0x00, 0x76, 0x93, 0xCD, 0x38, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0xDA, 0x63, 0x60, 0x00, 0x82, 0x13, 0x40, 0xC0, 0x40, 0x19, 0x03, 0x00, 0x52, 0x75, 0x19, 0x01,
+        0x53, 0x7A, 0xAA, 0x2E, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+    WriteBytes(dir / L"gray.png", kGrayPng, sizeof(kGrayPng));
+    SaveImage(Quadrants(64, 48, true).Get(), Format::Gif, dir / L"clear.gif");
+    for (Format format : {Format::WebP, Format::Bmp, Format::Tiff}) {
+        const Pixels gray = Load(Convert(dir / L"gray.png", format).outputPath);
+        CHECK(gray.At(1, 4).a == 0);
+        CHECK(Near(gray.At(6, 4), Bgra{200, 200, 200, 255}));
+        CheckQuadrants(Load(Convert(dir / L"clear.gif", format).outputPath), kRed, kGreen, kBlue, kClear, 16);
+    }
+    const Pixels jpeg = Load(Convert(dir / L"gray.png", Format::Jpeg).outputPath);
+    CHECK(Near(jpeg.At(1, 4), kWhite) && Near(jpeg.At(6, 4), Bgra{200, 200, 200, 255}));
+    CheckQuadrants(Load(Convert(dir / L"clear.gif", Format::Jpeg).outputPath), kRed, kGreen, kBlue, kWhite, 24);
+
+    // A GIF without transparency must not gain any.
+    iris::Image opaque;
+    opaque.pixels = Quadrants(16, 16);
+    ComPtr<IStream> stream;
+    CHECK_HR(SHCreateStreamOnFileEx((dir / L"opaque.gif").c_str(), STGM_WRITE | STGM_CREATE, 0, TRUE, nullptr, &stream));
+    CHECK_HR(iris::EncodeImage(Factory().Get(), opaque, Format::Gif, stream.Get()));
+    stream.Reset();
+    iris::Image decoded;
+    CHECK_HR(iris::DecodeImage(Factory().Get(), dir / L"opaque.gif", decoded));
+    CHECK(!decoded.hasAlpha);
+}
+
 TEST(IcoIsValidMultiSizeIcon) {
     TempDir dir;
     const std::wstring source = dir / L"logo.png";
