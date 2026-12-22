@@ -1201,6 +1201,24 @@ TEST(LostWritesAreReported) {
     }
 }
 
+TEST(LongPathsForVideoAndAudio) {
+    TempDir dir;
+    MakeVideo(dir / L"clip.mov", {});
+    std::wstring folder = dir.path();
+    while (folder.size() < 300) {
+        folder += L"\\a-rather-long-folder-name-for-testing";
+        CHECK(CreateDirectoryW(iris::ToApiPath(folder).c_str(), nullptr));
+    }
+    const std::wstring source = folder + L"\\clip.mov";
+    CHECK(source.size() > MAX_PATH);
+    CHECK(CopyFileW((dir / L"clip.mov").c_str(), iris::ToApiPath(source).c_str(), TRUE));
+    for (Format format : {Format::Mp4, Format::Mp3, Format::Gif}) {
+        const iris::FileResult result = Convert(source, format);
+        CHECK(result.outcome == Outcome::Converted);
+        CHECK(Exists(result.outputPath));
+    }
+}
+
 TEST(LongVideoToGifFails) {
     TempDir dir;
     VideoSpec spec;

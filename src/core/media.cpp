@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "errors.h"
+#include "output_file.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -72,6 +73,24 @@ struct Source {
     UINT32 channels = 0;
 };
 
+// Media Foundation does not take the \\?\ prefix in a URL, so files with a long
+// path are opened here and handed over as a stream, with their name because the
+// extension helps to recognize the format.
+HRESULT CreateReader(const std::wstring& path, IMFAttributes* attributes, ComPtr<IMFSourceReader>& reader) {
+    const std::wstring apiPath = ToApiPath(path);
+    if (apiPath == path) return MFCreateSourceReaderFromURL(path.c_str(), attributes, &reader);
+    ComPtr<IMFByteStream> stream;
+    ComPtr<IMFAttributes> origin;
+    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, apiPath.c_str(),
+                              &stream);
+    if (SUCCEEDED(hr)) hr = stream.As(&origin);
+    if (SUCCEEDED(hr)) {
+        hr = origin->SetString(MF_BYTESTREAM_ORIGIN_NAME, path.substr(path.find_last_of(L"\\/") + 1).c_str());
+    }
+    if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromByteStream(stream.Get(), attributes, &reader);
+    return hr;
+}
+
 // Times of the next compressed frames, read without decoding them.
 std::vector<LONGLONG> ReadFrameTimes(IMFSourceReader* reader, DWORD stream, size_t frames) {
     std::vector<LONGLONG> times;
@@ -91,7 +110,7 @@ std::vector<std::vector<LONGLONG>> SampleFrameTimes(const std::wstring& path, co
     constexpr size_t kFrames = 240;
     std::vector<std::vector<LONGLONG>> samples;
     ComPtr<IMFSourceReader> reader;
-    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)) ||
+    if (FAILED(CreateReader(path, nullptr, reader)) ||
         FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
         FAILED(reader->SetStreamSelection(source.videoStream, TRUE))) {
         return samples;
@@ -181,7 +200,7 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
     HRESULT hr = MFCreateAttributes(&attributes, 1);
     // Lets the reader convert, deinterlace and scale video to the type asked for.
     if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromURL(path.c_str(), attributes.Get(), &source.reader);
+    if (SUCCEEDED(hr)) hr = CreateReader(path, attributes.Get(), source.reader);
     if (FAILED(hr)) return hr;
 
     PROPVARIANT duration;
