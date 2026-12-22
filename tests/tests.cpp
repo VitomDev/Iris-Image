@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,6 +85,7 @@ struct Failure {
     } while (0)
 
 std::wstring g_worker;
+std::atomic<size_t> g_largestAllocation{SIZE_MAX};  // Larger ones fail, as if memory had run out.
 
 // --- Helpers ---------------------------------------------------------------
 
@@ -752,6 +754,25 @@ TEST(BatchContinuesAfterFailures) {
     CHECK(converted == 13);
     CHECK(Exists(dir / L"image3 (1).webp"));
     CHECK(dir.Files().size() == 13 + 13);
+}
+
+TEST(BatchContinuesAfterRunningOutOfMemory) {
+    TempDir dir;
+    std::vector<std::wstring> paths;
+    for (int i = 0; i < 6; ++i) {
+        paths.push_back(dir / (L"image" + std::to_wstring(i) + L".png"));
+        const UINT size = i == 2 ? 1200 : 40;
+        SaveImage(Quadrants(size, size).Get(), Format::Png, paths.back());
+    }
+    g_largestAllocation = 2000000;  // Only the large image needs more at once.
+    const std::vector<iris::FileResult> results = iris::ConvertFiles(paths, Format::WebP);
+    const iris::FileResult single = Convert(paths[2], Format::WebP);
+    g_largestAllocation = SIZE_MAX;
+    for (size_t i = 0; i < results.size(); ++i) {
+        CHECK(results[i].outcome == (i == 2 ? Outcome::Failed : Outcome::Converted));
+    }
+    CHECK(results[2].error == E_OUTOFMEMORY && single.error == E_OUTOFMEMORY);
+    CHECK(dir.Files().size() == 6 + 5);  // No temporary file left.
 }
 
 // --- Video and audio tests -------------------------------------------------
@@ -1441,6 +1462,14 @@ TEST(ShellInvokeStartsWorker) {
 }
 
 }  // namespace
+
+void* operator new(size_t size) {
+    void* memory = size <= g_largestAllocation ? std::malloc(size ? size : 1) : nullptr;
+    if (!memory) throw std::bad_alloc();
+    return memory;
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, size_t) noexcept { std::free(memory); }
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 1) g_worker = argv[1];

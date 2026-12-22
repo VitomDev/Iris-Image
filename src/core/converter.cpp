@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <new>
+#include <system_error>
 #include <thread>
 
 #include "errors.h"
@@ -105,8 +107,14 @@ FileResult ConvertMediaFile(IWICImagingFactory* factory, const std::wstring& sou
 
 FileResult ConvertWithFactory(IWICImagingFactory* factory, const std::wstring& sourcePath, Format target,
                               const MediaProgress& progress) {
-    return UsesMediaFoundation(sourcePath, target) ? ConvertMediaFile(factory, sourcePath, target, progress)
-                                                   : ConvertImage(factory, sourcePath, target);
+    // A file that does not fit in memory fails on its own; the rest of the batch
+    // goes on. The temporary file is already gone when the exception gets here.
+    try {
+        return UsesMediaFoundation(sourcePath, target) ? ConvertMediaFile(factory, sourcePath, target, progress)
+                                                       : ConvertImage(factory, sourcePath, target);
+    } catch (const std::bad_alloc&) {
+        return Failure(E_OUTOFMEMORY);
+    }
 }
 
 HRESULT CreateFactory(ComPtr<IWICImagingFactory>& factory) {
@@ -153,7 +161,8 @@ std::vector<FileResult> ConvertFiles(const std::vector<std::wstring>& sourcePath
             if (IsCanceled(options)) {
                 results[i] = Failure(kErrorCanceled);
             } else {
-                results[i] = SUCCEEDED(hr) ? ConvertImage(factory.Get(), sourcePaths[i], target) : Failure(hr);
+                results[i] = SUCCEEDED(hr) ? ConvertWithFactory(factory.Get(), sourcePaths[i], target, {})
+                                           : Failure(hr);
             }
             ++finished;
             report(i, 0.0);
@@ -165,7 +174,13 @@ std::vector<FileResult> ConvertFiles(const std::vector<std::wstring>& sourcePath
     const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
     const size_t threadCount = std::min<size_t>({images.size(), hardware, kMaxThreads});
     std::vector<std::thread> threads;
-    for (size_t i = 1; i < threadCount; ++i) threads.emplace_back(work);
+    threads.reserve(threadCount);
+    try {
+        for (size_t i = 1; i < threadCount; ++i) threads.emplace_back(work);
+    } catch (const std::system_error&) {
+        // No resources for another thread: the ones there are do all the work.
+    } catch (const std::bad_alloc&) {
+    }
     if (!images.empty()) work();  // The calling thread works too.
     for (std::thread& thread : threads) thread.join();
 
@@ -178,7 +193,7 @@ std::vector<FileResult> ConvertFiles(const std::vector<std::wstring>& sourcePath
             if (IsCanceled(options)) {
                 results[i] = Failure(kErrorCanceled);
             } else {
-                results[i] = SUCCEEDED(hr) ? ConvertMediaFile(factory.Get(), sourcePaths[i], target, progress)
+                results[i] = SUCCEEDED(hr) ? ConvertWithFactory(factory.Get(), sourcePaths[i], target, progress)
                                            : Failure(hr);
             }
             ++finished;

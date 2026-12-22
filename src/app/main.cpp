@@ -11,6 +11,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <new>
 #include <string>
 #include <vector>
 
@@ -128,9 +129,15 @@ int Run(int argc, wchar_t** argv) {
         state.index = index;
         state.permille = static_cast<int>(progress * 1000.0);
     };
-    std::vector<iris::FileResult> results;
+    // What is reported if memory runs out before the batch can even start.
+    std::vector<iris::FileResult> results(paths.size(), {iris::Outcome::Failed, E_OUTOFMEMORY, {}});
     iris::RunWithProgress(std::wstring(L"Converting to ") + iris::FormatLabel(target), paths, state,
-                          [&] { results = iris::ConvertFiles(paths, target, options); });
+                          [&] {
+                              try {
+                                  results = iris::ConvertFiles(paths, target, options);
+                              } catch (const std::bad_alloc&) {
+                              }
+                          });
 
     ReportResults(paths, results, target);
     for (const iris::FileResult& result : results) {
