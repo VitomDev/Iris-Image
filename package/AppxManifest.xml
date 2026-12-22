@@ -22,7 +22,7 @@
     Name="Iris.ImageConverter"
     ProcessorArchitecture="x64"
     Publisher="CN=Iris, OID.2.25.311729368913984317654407730594956997722=1"
-    Version="2.0.0.0" />
+    Version="2.1.0.0" />
 
   <Properties>
     <DisplayName>Iris Media</DisplayName>

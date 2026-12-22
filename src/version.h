@@ -1,6 +1,6 @@
 #pragma once
 
 #define IRIS_VERSION_MAJOR 2
-#define IRIS_VERSION_MINOR 0
+#define IRIS_VERSION_MINOR 1
 #define IRIS_VERSION_PATCH 0
-#define IRIS_VERSION_STRING "2.0.0"
+#define IRIS_VERSION_STRING "2.1.0"
