@@ -40,8 +40,10 @@ struct FrameRate {
 // can be half the real one (most MKV and WebM files: it halves DefaultDuration
 // when the file does not say the video is progressive) or always 30 (WMV files
 // that do not store it), so it is checked against samples: the times, in 100 ns
-// units, of consecutive frames in one or more places of the video.
-FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>> samples);
+// units, of consecutive frames in one or more places of the video. When whole is
+// set there is one sample with every frame, and the rate chosen loses none of
+// them if a reasonable one can (repeating frames is harmless).
+FrameRate ChooseFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>> samples, bool whole);
 
 // Converts a video or audio file with Media Foundation into the stream:
 //  - MP4: H.264 video and AAC audio, at the source size (up to 4K).

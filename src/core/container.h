@@ -27,6 +27,9 @@ struct MovTrack {
     std::vector<Edit> edits;
     // Repeats, reorders, pauses or changes the speed: more than cuts and delays.
     bool complexEdits = false;
+    // Video only: when each frame is shown, before the edits, in the order they
+    // are stored. Empty when the file does not say it in one place.
+    std::vector<LONGLONG> frameTimes;
 };
 
 struct MovIndex {

@@ -14,6 +14,7 @@ namespace {
 
 constexpr LONGLONG kSecond = 10000000;
 constexpr ULONGLONG kMaxIndexSize = 256ull << 20;
+constexpr size_t kMaxFrames = 20000000;  // 90 hours at 60 frames per second.
 constexpr LONGLONG kForever = std::numeric_limits<LONGLONG>::max() / 4;
 
 class File {
@@ -146,6 +147,34 @@ void ReadEdits(Box list, uint32_t movieScale, uint32_t mediaScale, MovTrack& tra
     }
 }
 
+void ReadFrameTimes(Box tables, uint32_t scale, MovTrack& track) {
+    const Box durations = FindBox(tables, Type("stts"));
+    const Box offsets = FindBox(tables, Type("ctts"));
+    const size_t offsetRuns = TableCount(offsets, 8);
+    size_t offsetRun = 0;
+    uint32_t offsetsLeft = 0;
+    int32_t offset = 0;
+    int64_t time = 0;
+    for (size_t run = 0; run < TableCount(durations, 8); ++run) {
+        const uint32_t frames = Get32(durations.data + 8 + run * 8);
+        const uint32_t duration = Get32(durations.data + 12 + run * 8);
+        if (frames > kMaxFrames - track.frameTimes.size()) {
+            track.frameTimes.clear();
+            return;
+        }
+        for (uint32_t i = 0; i < frames; ++i) {
+            while (offsetsLeft == 0 && offsetRun < offsetRuns) {
+                offsetsLeft = Get32(offsets.data + 8 + offsetRun * 8);
+                offset = static_cast<int32_t>(Get32(offsets.data + 12 + offsetRun * 8));
+                ++offsetRun;
+            }
+            track.frameTimes.push_back(ToTime(time + (offsetsLeft > 0 ? offset : 0), scale));
+            if (offsetsLeft > 0) --offsetsLeft;
+            time += duration;
+        }
+    }
+}
+
 }  // namespace
 
 bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
@@ -186,6 +215,8 @@ bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
     const Box movie{data.data(), data.size()};
     const uint32_t movieScale = TimeScale(FindBox(movie, Type("mvhd")));
     if (movieScale == 0) return false;
+    // Fragmented files keep the times of the frames next to them.
+    const bool fragmented = FindBox(movie, Type("mvex")).data != nullptr;
     ForEachBox(movie, [&](uint32_t type, Box box) {
         if (type != Type("trak")) return;
         const Box edits = FindBox(box, Type("edts"));
@@ -200,6 +231,9 @@ bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
         MovTrack track;
         track.video = kind == Type("vide");
         ReadEdits(FindBox(edits, Type("elst")), movieScale, scale, track);
+        if (track.video && !fragmented) {
+            ReadFrameTimes(FindBox(FindBox(media, Type("minf")), Type("stbl")), scale, track);
+        }
         index.tracks.push_back(std::move(track));
     });
     return true;

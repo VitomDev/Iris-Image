@@ -19,10 +19,12 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
+#include <webp/encode.h>
 #include <webp/mux.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,7 @@
 #include <functional>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1219,13 +1222,13 @@ std::vector<LONGLONG> FrameTimes(double rate, int count, bool milliseconds = tru
 }
 
 TEST(FrameRateMatchesTheFrames) {
-    auto choose = [](iris::FrameRate reported, std::vector<std::vector<LONGLONG>> samples) {
-        const iris::FrameRate rate = iris::ChooseFrameRate(reported, std::move(samples));
+    auto choose = [](iris::FrameRate reported, std::vector<std::vector<LONGLONG>> samples, bool whole = false) {
+        const iris::FrameRate rate = iris::ChooseFrameRate(reported, std::move(samples), whole);
         return static_cast<double>(rate.numerator) / rate.denominator;
     };
     const double ntsc = 1000 / 1001.0;
     // Right as reported: nothing changes, not even the way it is written.
-    const iris::FrameRate same = iris::ChooseFrameRate({10000000, 417083}, {FrameTimes(24 * ntsc, 240, false)});
+    const iris::FrameRate same = iris::ChooseFrameRate({10000000, 417083}, {FrameTimes(24 * ntsc, 240, false)}, true);
     CHECK(same.numerator == 10000000 && same.denominator == 417083);
     CHECK(Near(choose({2500000, 17361}, {FrameTimes(144, 240, false)}), 144.0, 0.01));
     CHECK(choose({165, 1}, {FrameTimes(165, 240, false)}) == 165.0);
@@ -1234,9 +1237,10 @@ TEST(FrameRateMatchesTheFrames) {
     CHECK(choose({125, 10}, {FrameTimes(25, 240)}) == 25.0);
     CHECK(Near(choose({1198802156, 100000000}, {FrameTimes(24 * ntsc, 240)}), 24 * ntsc, 0.0001));
     // WMV: reported as 30.
-    CHECK(choose({30, 1}, {FrameTimes(25, 240)}) == 25.0);
+    CHECK(choose({30, 1}, {FrameTimes(25, 240)}, true) == 25.0);
+    CHECK(choose({30, 1}, {FrameTimes(25, 240)}) == 30.0);  // The rest of the video may be faster.
     CHECK(choose({30, 1}, {FrameTimes(60, 240)}) == 60.0);
-    CHECK(choose({30, 1}, {FrameTimes(24 * ntsc, 240)}) == 24000 / 1001.0);
+    CHECK(choose({30, 1}, {FrameTimes(24 * ntsc, 240)}, true) == 24000 / 1001.0);
     // Slow motion is divided evenly to a rate encoders accept.
     CHECK(choose({240, 1}, {FrameTimes(240, 240, false)}) == 120.0);
     CHECK(choose({180, 1}, {FrameTimes(180, 240, false)}) == 90.0);
@@ -1250,9 +1254,28 @@ TEST(FrameRateMatchesTheFrames) {
     for (size_t i = 4; i < dropped.size(); i += 4) std::swap(dropped[i], dropped[i - 2]);
     CHECK(choose({62500, 1473}, {dropped}) == 60.0);
     CHECK(choose({30, 1}, {FrameTimes(5, 240), FrameTimes(60, 120), FrameTimes(60, 120)}) == 60.0);
+    // With every frame at hand none is lost, however late the video speeds up.
+    auto after = [](std::vector<LONGLONG> times, const std::vector<LONGLONG>& more) {
+        const LONGLONG start = times.back() + times[1] - times[0];
+        for (const LONGLONG time : more) times.push_back(start + time);
+        return times;
+    };
+    CHECK(choose({30, 1}, {after(FrameTimes(10, 300), FrameTimes(30, 900))}, true) == 30.0);
+    CHECK(choose({30, 1}, {after(FrameTimes(15, 250), FrameTimes(60, 120))}, true) == 60.0);
+    CHECK(choose({15, 1}, {after(FrameTimes(30, 300), FrameTimes(60, 300))}, true) == 60.0);
+    CHECK(choose({15, 2}, {after(FrameTimes(10, 5000), FrameTimes(30, 20))}, true) == 30.0);
+    CHECK(choose({40, 1}, {after(FrameTimes(30, 300), FrameTimes(120, 300))}, true) == 120.0);
+    CHECK(Near(choose({14178, 1000}, {after(FrameTimes(24, 120), FrameTimes(30, 150))}, true), 30.0, 0.05));
+    CHECK(choose({30, 1}, {FrameTimes(60, 2)}, true) == 60.0);
+    // Two frames together by accident are not worth 120 frames per second.
+    std::vector<LONGLONG> accident = FrameTimes(30, 300);
+    accident.insert(accident.begin() + 100, accident[99] + kSecond / 1000);
+    CHECK(choose({30, 1}, {accident}, true) <= 60.0);
     // Too little to tell.
     CHECK(choose({30, 1}, {}) == 30.0);
     CHECK(choose({30, 1}, {{0, 0, 0}}) == 30.0);
+    CHECK(choose({30, 1}, {{0, 0, 0}}, true) == 30.0);
+    CHECK(choose({30, 1}, {{}}, true) == 30.0);
 }
 
 void Append(std::vector<BYTE>& to, const std::vector<BYTE>& bytes) { to.insert(to.end(), bytes.begin(), bytes.end()); }
@@ -1261,6 +1284,135 @@ std::vector<BYTE> BigEndian(uint64_t value, int size) {
     std::vector<BYTE> bytes;
     for (int i = size - 1; i >= 0; --i) bytes.push_back(static_cast<BYTE>(value >> 8 * i));
     return bytes;
+}
+
+// Writes a silent WebM whose frames, shown at the given milliseconds, carry their
+// number. A WebP picture is a VP8 key frame, so no video encoder is needed.
+constexpr int kCodeBits = 12;
+constexpr int kCodeCell = 32;
+void MakeNumberedWebM(const std::wstring& path, const std::vector<int>& times, bool duration, int defaultDuration) {
+    auto element = [](uint32_t id, const std::vector<BYTE>& data) {
+        const int idSize = id > 0xFFFFFF ? 4 : id > 0xFFFF ? 3 : id > 0xFF ? 2 : 1;
+        std::vector<BYTE> bytes = BigEndian(id, idSize);
+        Append(bytes, BigEndian(0x0100000000000000ull | data.size(), 8));
+        Append(bytes, data);
+        return bytes;
+    };
+    auto number = [&](uint32_t id, uint64_t value) { return element(id, BigEndian(value, 8)); };
+    auto text = [&](uint32_t id, std::string_view value) { return element(id, {value.begin(), value.end()}); };
+    auto join = [](std::initializer_list<std::vector<BYTE>> parts) {
+        std::vector<BYTE> all;
+        for (const std::vector<BYTE>& part : parts) Append(all, part);
+        return all;
+    };
+    constexpr int kWidth = kCodeCell * 4;
+    constexpr int kHeight = kCodeCell * 3;
+
+    std::vector<BYTE> info = join({number(0x2AD7B1, 1000000), text(0x4D80, "Iris"), text(0x5741, "Iris")});
+    if (duration) Append(info, element(0x4489, BigEndian(std::bit_cast<uint64_t>(times.back() + 33.0), 8)));
+    std::vector<BYTE> track = join({number(0xD7, 1), number(0x73C5, 1), number(0x83, 1), text(0x86, "V_VP8"),
+                                    element(0xE0, join({number(0xB0, kWidth), number(0xBA, kHeight)}))});
+    if (defaultDuration) Append(track, number(0x23E383, static_cast<uint64_t>(defaultDuration)));
+    std::vector<BYTE> segment = join({element(0x1549A966, info), element(0x1654AE6B, element(0xAE, track))});
+
+    std::vector<BYTE> pixels(kWidth * kHeight * 3);
+    for (size_t frame = 0; frame < times.size(); ++frame) {
+        for (int y = 0; y < kHeight; ++y) {
+            for (int x = 0; x < kWidth * 3; ++x) {
+                const int bit = y / kCodeCell * 4 + x / 3 / kCodeCell;
+                pixels[static_cast<size_t>(y) * kWidth * 3 + x] = frame >> bit & 1 ? 230 : 25;
+            }
+        }
+        uint8_t* webp = nullptr;
+        const size_t size = WebPEncodeBGR(pixels.data(), kWidth, kHeight, kWidth * 3, 60, &webp);
+        CHECK(size > 20 && std::memcmp(webp + 12, "VP8 ", 4) == 0);
+        std::vector<BYTE> block = {0x81, 0, 0, 0x80};
+        UINT32 length = 0;
+        std::memcpy(&length, webp + 16, 4);
+        block.insert(block.end(), webp + 20, webp + 20 + length);
+        WebPFree(webp);
+        Append(segment, element(0x1F43B675, join({number(0xE7, static_cast<uint64_t>(times[frame])),
+                                                  element(0xA3, block)})));
+    }
+    const std::vector<BYTE> file = join({element(0x1A45DFA3, join({number(0x4286, 1), number(0x42F7, 1),
+                                                                   number(0x42F2, 4), number(0x42F3, 8),
+                                                                   text(0x4282, "webm"), number(0x4287, 2),
+                                                                   number(0x4285, 2)})),
+                                         element(0x18538067, segment)});
+    WriteBytes(path, file.data(), file.size());
+}
+
+// The numbers of the frames in a video, in the order they are shown.
+std::vector<int> FrameNumbers(const std::wstring& path) {
+    MediaFoundationScope mediaFoundation;
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> type;
+    CHECK_HR(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader));
+    CHECK_HR(MFCreateMediaType(&type));
+    CHECK_HR(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+    CHECK_HR(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+    const DWORD stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    CHECK_HR(reader->SetCurrentMediaType(stream, nullptr, type.Get()));
+    CHECK_HR(reader->GetCurrentMediaType(stream, &type));
+    UINT32 width = 0, height = 0;
+    CHECK_HR(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height));
+    std::vector<int> numbers;
+    for (DWORD flags = 0; !(flags & MF_SOURCE_READERF_ENDOFSTREAM);) {
+        ComPtr<IMFSample> sample;
+        CHECK_HR(reader->ReadSample(stream, 0, nullptr, &flags, nullptr, &sample));
+        if (!sample) continue;
+        ComPtr<IMFMediaBuffer> buffer;
+        BYTE* data = nullptr;
+        CHECK_HR(sample->ConvertToContiguousBuffer(&buffer));
+        CHECK_HR(buffer->Lock(&data, nullptr, nullptr));
+        int number = 0;
+        for (int bit = 0; bit < kCodeBits; ++bit) {
+            const size_t x = bit % 4 * kCodeCell + kCodeCell / 2;
+            const size_t y = bit / 4 * kCodeCell + kCodeCell / 2;
+            if (data[y * width + x] > 125) number |= 1 << bit;
+        }
+        buffer->Unlock();
+        numbers.push_back(number);
+    }
+    return numbers;
+}
+
+TEST(VideosThatSpeedUpKeepTheirFrames) {
+    TempDir dir;
+    auto speeds = [](std::initializer_list<std::pair<int, int>> parts) {  // Frames per second and frames.
+        std::vector<int> times;
+        double time = 0;
+        for (const auto& [fps, frames] : parts) {
+            for (int i = 0; i < frames; ++i, time += 1000.0 / fps) times.push_back(static_cast<int>(time + 0.5));
+        }
+        return times;
+    };
+    const struct {
+        std::vector<int> times;
+        double seconds;
+    } cases[] = {
+        {speeds({{10, 250}, {30, 300}}), 35.0},  // Slow for longer than a sample of the start.
+        {speeds({{15, 250}, {60, 60}}), 17.7},
+        {speeds({{60, 2}}), 0.0},
+    };
+    for (const auto& test : cases) {
+        for (const bool duration : {true, false}) {
+            for (const int defaultDuration : {0, 33333333}) {
+                const std::wstring source = dir / L"recording.webm";
+                MakeNumberedWebM(source, test.times, duration, defaultDuration);
+                const iris::FileResult result = Convert(source, Format::Mp4);
+                CHECK_HR(result.error);
+                std::vector<int> shown = FrameNumbers(result.outputPath);
+                CHECK(std::is_sorted(shown.begin(), shown.end()));
+                shown.erase(std::unique(shown.begin(), shown.end()), shown.end());
+                // Media Foundation itself loses one frame at the beginning when a file
+                // tells neither its duration nor its rate.
+                CHECK(shown.size() + 1 >= test.times.size() && shown.back() + 1 == static_cast<int>(test.times.size()));
+                CHECK(Near(Probe(result.outputPath).seconds, test.seconds, 0.15));
+                CHECK(DeleteFileW(result.outputPath.c_str()));
+            }
+        }
+    }
 }
 
 struct EditEntry {
