@@ -2,7 +2,8 @@
 //
 //   Iris.exe convert <format> <file>...
 //   Iris.exe convert <format> --list <file>   (UTF-16 file, one path per line;
-//                                             deleted after reading)
+//                                             deleted after reading if it is one
+//                                             the context menu wrote)
 //
 // It converts the files, shows a progress window when that takes more than a
 // moment, reports failures with a notification and exits.
@@ -17,6 +18,7 @@
 
 #include "../core/converter.h"
 #include "../core/errors.h"
+#include "../core/output_file.h"
 #include "notification.h"
 #include "progress_window.h"
 
@@ -32,9 +34,21 @@ std::wstring FileName(const std::wstring& path) {
     return separator == std::wstring::npos ? path : path.substr(separator + 1);
 }
 
+// True for the lists the context menu writes: "Iris-<token>.txt" in the
+// temporary folder. Any other list belongs to the user.
+bool IsOwnList(const std::wstring& listPath) {
+    wchar_t folder[MAX_PATH + 1];
+    const DWORD length = GetTempPathW(ARRAYSIZE(folder), folder);
+    return length > 0 && length < ARRAYSIZE(folder) && listPath.size() > length &&
+           CompareStringOrdinal(listPath.c_str(), static_cast<int>(length), folder, static_cast<int>(length),
+                                TRUE) == CSTR_EQUAL &&
+           iris::IsGeneratedName(std::wstring_view(listPath).substr(length), L"Iris-", L".txt");
+}
+
 bool ReadPathList(const std::wstring& listPath, std::vector<std::wstring>& paths) {
+    const DWORD flags = IsOwnList(listPath) ? FILE_FLAG_DELETE_ON_CLOSE : FILE_ATTRIBUTE_NORMAL;
     const HANDLE file = CreateFileW(listPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                    OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+                                    OPEN_EXISTING, flags, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER size{};

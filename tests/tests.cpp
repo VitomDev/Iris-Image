@@ -1398,12 +1398,26 @@ TEST(WorkerReadsAndDeletesListFile) {
         SaveImage(Quadrants(16, 16).Get(), Format::Png, path);
         list += path + L"\r\n";
     }
-    TempDir listDir;
-    const std::wstring listPath = listDir / L"selection.txt";
-    WriteBytes(listPath, list.data(), list.size() * sizeof(wchar_t));
-    CHECK(RunWorker(L"convert bmp --list \"" + listPath + L"\"") == 0);
+    // Named and placed as the context menu does.
+    wchar_t temp[MAX_PATH + 1];
+    CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0);
+    wchar_t name[40];
+    wsprintfW(name, L"Iris-%08lx%08lx.txt", GetCurrentProcessId(), GetTickCount());
+    const std::wstring ownList = std::wstring(temp) + name;
+    WriteBytes(ownList, list.data(), list.size() * sizeof(wchar_t));
+    CHECK(RunWorker(L"convert bmp --list \"" + ownList + L"\"") == 0);
     for (int i = 0; i < 3; ++i) CHECK(Exists(dir / (L"list" + std::to_wstring(i) + L".bmp")));
-    CHECK(!Exists(listPath));
+    CHECK(!Exists(ownList));
+
+    // A list written by the user is read too, but it is not Iris's to delete; and
+    // neither is a file passed by mistake.
+    TempDir listDir;
+    WriteBytes(listDir / L"selection.txt", list.data(), list.size() * sizeof(wchar_t));
+    CHECK(RunWorker(L"convert tiff --list \"" + (listDir / L"selection.txt") + L"\"") == 0);
+    CHECK(Exists(dir / L"list2.tiff") && Exists(listDir / L"selection.txt"));
+    WriteBytes(listDir / L"empty.txt", "", 0);
+    CHECK(RunWorker(L"convert tiff --list \"" + (listDir / L"empty.txt") + L"\"") == 2);
+    CHECK(Exists(listDir / L"empty.txt"));
 }
 
 TEST(WorkerConvertsVideo) {
