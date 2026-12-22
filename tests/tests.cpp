@@ -19,6 +19,8 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
+#include <webp/mux.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -539,6 +541,58 @@ TEST(ExifOrientationIsApplied) {
                 throw Failure{"orientation " + std::to_string(orientation) + ", quadrant " + std::to_string(i)};
             }
         }
+    }
+}
+
+// EXIF data holding only an orientation.
+std::vector<BYTE> OrientationExif(UINT orientation, bool bigEndian) {
+    if (bigEndian) {
+        return {'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, static_cast<BYTE>(orientation), 0, 0,
+                0, 0, 0, 0};
+    }
+    return {'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0,
+            static_cast<BYTE>(orientation), 0, 0, 0, 0, 0, 0, 0};
+}
+
+TEST(ExifOrientationInPngAndWebP) {
+    TempDir dir;
+    const ComPtr<IWICBitmap> stored = Quadrants(64, 32);
+    SaveImage(stored.Get(), Format::Png, dir / L"plain.png");
+    SaveImage(stored.Get(), Format::WebP, dir / L"plain.webp");
+
+    // The chunk goes right before the last one, IEND (12 bytes).
+    std::vector<BYTE> png = ReadBytes(dir / L"plain.png");
+    std::vector<BYTE> chunk = {0, 0, 0, 0, 'e', 'X', 'I', 'f'};
+    const std::vector<BYTE> pngExif = OrientationExif(6, true);
+    chunk[3] = static_cast<BYTE>(pngExif.size());
+    chunk.insert(chunk.end(), pngExif.begin(), pngExif.end());
+    UINT32 crc = ~0u;
+    for (size_t i = 4; i < chunk.size(); ++i) {
+        crc ^= chunk[i];
+        for (int bit = 0; bit < 8; ++bit) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0);
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) chunk.push_back(static_cast<BYTE>(~crc >> shift));
+    png.insert(png.end() - 12, chunk.begin(), chunk.end());
+    WriteBytes(dir / L"turned.png", png.data(), png.size());
+
+    const std::vector<BYTE> webp = ReadBytes(dir / L"plain.webp");
+    const std::vector<BYTE> webpExif = OrientationExif(6, false);
+    const WebPData file{webp.data(), webp.size()};
+    const WebPData exif{webpExif.data(), webpExif.size()};
+    WebPData assembled{};
+    WebPMux* mux = WebPMuxCreate(&file, 0);
+    CHECK(mux && WebPMuxSetChunk(mux, "EXIF", &exif, 0) == WEBP_MUX_OK &&
+          WebPMuxAssemble(mux, &assembled) == WEBP_MUX_OK);
+    WriteBytes(dir / L"turned.webp", assembled.bytes, assembled.size);
+    WebPDataClear(&assembled);
+    WebPMuxDelete(mux);
+
+    for (const wchar_t* name : {L"turned.png", L"turned.webp"}) {
+        const iris::FileResult result = Convert(dir / name, Format::Bmp);
+        CHECK(result.outcome == Outcome::Converted);
+        const Pixels p = Load(result.outputPath);
+        CHECK(p.width == 32 && p.height == 64);
+        CheckQuadrants(p, kBlue, kRed, kYellow, kGreen, 30);
     }
 }
 

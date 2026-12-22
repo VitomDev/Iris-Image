@@ -85,6 +85,64 @@ std::vector<BYTE> ReadRgbProfile(IWICImagingFactory* factory, IWICBitmapFrameDec
     return {};
 }
 
+// Orientation (1-8) in a block of EXIF data, which is a small TIFF file. WIC finds
+// it by itself in JPEG and TIFF files, but not in PNG, and WebP does not go
+// through WIC.
+UINT OrientationFromExif(const BYTE* data, size_t size) {
+    constexpr BYTE kPrefix[] = {'E', 'x', 'i', 'f', 0, 0};  // Only some programs write it.
+    if (size >= sizeof(kPrefix) && std::memcmp(data, kPrefix, sizeof(kPrefix)) == 0) {
+        data += sizeof(kPrefix);
+        size -= sizeof(kPrefix);
+    }
+    if (size < 8 || (std::memcmp(data, "II", 2) != 0 && std::memcmp(data, "MM", 2) != 0)) return 1;
+    const bool bigEndian = data[0] == 'M';
+    const auto get16 = [&](size_t at) -> UINT {
+        return bigEndian ? data[at] << 8 | data[at + 1] : data[at + 1] << 8 | data[at];
+    };
+    const auto get32 = [&](size_t at) -> size_t {
+        return bigEndian ? static_cast<size_t>(get16(at)) << 16 | get16(at + 2)
+                         : static_cast<size_t>(get16(at + 2)) << 16 | get16(at);
+    };
+    const size_t directory = get32(4);
+    if (get16(2) != 42 || directory > size - 2) return 1;
+    const UINT count = get16(directory);
+    for (size_t i = 0, at = directory + 2; i < count && at + 12 <= size; ++i, at += 12) {
+        if (get16(at) != 274 || get16(at + 2) != 3) continue;  // Orientation, as a 16-bit number.
+        const UINT orientation = get16(at + 8);
+        return orientation >= 1 && orientation <= 8 ? orientation : 1;
+    }
+    return 1;
+}
+
+// Orientation in the eXIf chunk of a PNG file, 1 for anything else. Leaves the
+// stream at the beginning.
+UINT ReadPngOrientation(IStream* stream) {
+    constexpr BYTE kSignature[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    constexpr ULONG kMaxExifSize = 1 << 20;
+    BYTE header[8] = {};
+    ULONG read = 0;
+    UINT orientation = 1;
+    if (SUCCEEDED(stream->Read(header, sizeof(header), &read)) && read == sizeof(header) &&
+        std::memcmp(header, kSignature, sizeof(kSignature)) == 0) {
+        while (SUCCEEDED(stream->Read(header, sizeof(header), &read)) && read == sizeof(header)) {
+            const ULONG size = static_cast<ULONG>(header[0]) << 24 | header[1] << 16 | header[2] << 8 | header[3];
+            if (std::memcmp(header + 4, "IEND", 4) == 0) break;
+            if (std::memcmp(header + 4, "eXIf", 4) == 0) {
+                std::vector<BYTE> exif(std::min(size, kMaxExifSize));
+                if (SUCCEEDED(stream->Read(exif.data(), static_cast<ULONG>(exif.size()), &read))) {
+                    orientation = OrientationFromExif(exif.data(), read);
+                }
+                break;
+            }
+            LARGE_INTEGER next;
+            next.QuadPart = static_cast<LONGLONG>(size) + 4;  // The data and its checksum.
+            if (FAILED(stream->Seek(next, STREAM_SEEK_CUR, nullptr))) break;
+        }
+    }
+    stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr);
+    return orientation;
+}
+
 // EXIF orientation (1-8) as stored in JPEG and TIFF files.
 UINT ReadOrientation(IWICBitmapFrameDecode* frame) {
     ComPtr<IWICMetadataQueryReader> reader;
@@ -112,6 +170,19 @@ WICBitmapTransformOptions OrientationTransform(UINT orientation) {
         case 8: return WICBitmapTransformRotate270;
         default: return WICBitmapTransformRotate0;
     }
+}
+
+// Turns the decoded pixels upright.
+HRESULT ApplyOrientation(IWICImagingFactory* factory, IWICBitmap* decoded, UINT orientation, Image& image) {
+    const WICBitmapTransformOptions transform = OrientationTransform(orientation);
+    ComPtr<IWICBitmapFlipRotator> rotator;
+    HRESULT hr = factory->CreateBitmapFlipRotator(&rotator);
+    if (SUCCEEDED(hr)) hr = rotator->Initialize(decoded, transform);
+    if (FAILED(hr)) return hr;
+    image.pixels = rotator;
+    // Rotate90 and Rotate270 both set this bit; they swap the axes.
+    if (transform & WICBitmapTransformRotate90) std::swap(image.dpiX, image.dpiY);
+    return S_OK;
 }
 
 HRESULT ReadWholeStream(IStream* stream, std::vector<BYTE>& data) {
@@ -188,6 +259,14 @@ HRESULT DecodeWebP(IWICImagingFactory* factory, IStream* stream, Image& image) {
         image.hasAlpha = frame.has_alpha || (flags & ANIMATION_FLAG) != 0;
         image.container = GUID_ContainerFormatWebp;
         image.pixels = bitmap;
+    }
+    if (SUCCEEDED(hr) && (flags & EXIF_FLAG)) {
+        WebPChunkIterator chunk{};
+        if (WebPDemuxGetChunk(demux, "EXIF", 1, &chunk)) {
+            const UINT orientation = OrientationFromExif(chunk.chunk.bytes, chunk.chunk.size);
+            if (orientation != 1) hr = ApplyOrientation(factory, bitmap.Get(), orientation, image);
+            WebPDemuxReleaseChunkIterator(&chunk);
+        }
     }
     if (frame.fragment.bytes) WebPDemuxReleaseIterator(&frame);
     WebPDemuxDelete(demux);
@@ -278,6 +357,7 @@ HRESULT PlaceOnGifCanvas(IWICImagingFactory* factory, IWICBitmapDecoder* decoder
 }
 
 HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image) {
+    const UINT pngOrientation = ReadPngOrientation(stream);
     ComPtr<IWICBitmapDecoder> decoder;
     HRESULT hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
     if (FAILED(hr)) return hr;
@@ -304,8 +384,8 @@ HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image
     image.hasAlpha = PixelFormatHasAlpha(factory, pixelFormat) || PaletteHasAlpha(factory, frame.Get());
     image.rgbProfile = ReadRgbProfile(factory, frame.Get());
 
-    const WICBitmapTransformOptions transform = OrientationTransform(ReadOrientation(frame.Get()));
-    if (transform == WICBitmapTransformRotate0) {
+    const UINT orientation = pngOrientation != 1 ? pngOrientation : ReadOrientation(frame.Get());
+    if (orientation == 1) {
         image.pixels = frame;
         if (image.container != GUID_ContainerFormatGif) return S_OK;
         return PlaceOnGifCanvas(factory, decoder.Get(), frame.Get(), image);
@@ -313,15 +393,8 @@ HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image
     // Encoders pull a few rows at a time and rotated rows are columns of the file,
     // so without a decoded copy the codec would start over again and again.
     ComPtr<IWICBitmap> decoded;
-    ComPtr<IWICBitmapFlipRotator> rotator;
     hr = factory->CreateBitmapFromSource(frame.Get(), WICBitmapCacheOnLoad, &decoded);
-    if (SUCCEEDED(hr)) hr = factory->CreateBitmapFlipRotator(&rotator);
-    if (SUCCEEDED(hr)) hr = rotator->Initialize(decoded.Get(), transform);
-    if (FAILED(hr)) return hr;
-    image.pixels = rotator;
-    // Rotate90 and Rotate270 both set this bit; they swap the axes.
-    if (transform & WICBitmapTransformRotate90) std::swap(image.dpiX, image.dpiY);
-    return S_OK;
+    return SUCCEEDED(hr) ? ApplyOrientation(factory, decoded.Get(), orientation, image) : hr;
 }
 
 }  // namespace
