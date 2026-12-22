@@ -1270,7 +1270,24 @@ TEST(FrameRateMatchesTheFrames) {
     // Two frames together by accident are not worth 120 frames per second.
     std::vector<LONGLONG> accident = FrameTimes(30, 300);
     accident.insert(accident.begin() + 100, accident[99] + kSecond / 1000);
-    CHECK(choose({30, 1}, {accident}, true) <= 60.0);
+    CHECK(choose({30, 1}, {accident}, true) == 30.0);
+    // Nor is a frame that comes late now and then, or where clips are joined.
+    for (const double rate : {24.0, 25.0, 30.0, 30 * ntsc, 60.0}) {
+        for (const size_t count : {size_t{90}, size_t{900}}) {
+            std::vector<LONGLONG> late = FrameTimes(rate, static_cast<int>(count), false);
+            for (size_t i = count / 2; i < count; i += 250) {
+                late[i] += static_cast<LONGLONG>(0.65 * kSecond / rate);
+            }
+            CHECK(Near(choose({static_cast<UINT32>(std::lround(rate * 1000)), 1000}, {late}, true), rate, 0.001));
+        }
+    }
+    CHECK(choose({30, 1}, {after(FrameTimes(30, 200), FrameTimes(30, 200))}, true) == 30.0);
+    // When they are many, a multiple of the pace keeps the motion even.
+    for (const double rate : {24.0, 25.0, 30.0}) {
+        std::vector<LONGLONG> late = FrameTimes(rate, 300, false);
+        for (size_t i = 20; i < late.size(); i += 30) late[i] += static_cast<LONGLONG>(0.6 * kSecond / rate);
+        CHECK(choose({static_cast<UINT32>(rate), 1}, {late}, true) == 2 * rate);
+    }
     // Too little to tell.
     CHECK(choose({30, 1}, {}) == 30.0);
     CHECK(choose({30, 1}, {{0, 0, 0}}) == 30.0);

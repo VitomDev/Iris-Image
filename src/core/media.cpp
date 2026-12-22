@@ -427,18 +427,54 @@ FrameRate MeasureFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>
     std::vector<LONGLONG>& times = samples.front();
     times.erase(std::unique(times.begin(), times.end()), times.end());
     size_t fewest = WorstLostFrames(times, ToDouble(measured));
-    if (steady ? LostFrames(times, ToDouble(measured)) == 0 : fewest == 0 && best != rate) return measured;
+    if (steady) {
+        // A frame that comes late now and then takes the place of the next one. That
+        // is not worth an uneven pace and more frames, unless the video does speed
+        // up for a while.
+        if (LostFrames(times, ToDouble(measured)) == 0) return measured;
+        // The average that some files report falls behind the pace, frame by frame.
+        if (const size_t lost = WorstLostFrames(times, best); lost < fewest) {
+            fewest = lost;
+            measured = ToFrameRate(best);
+        }
+        const bool speedsUp = fastest > 1.5 * ToDouble(measured);
+        if (!speedsUp && fewest <= std::max<size_t>(1, times.size() / 200)) return measured;
+    } else if (fewest == 0 && best != rate) {
+        return measured;
+    }
     // Two frames a few milliseconds apart by accident do not call for 120 frames
     // per second, only a stretch of them does.
     const double limit = std::max({60.0, 1.03 * fastest, ToDouble(measured)});
     if (LostFrames(times, reportedRate) == 0) return reported;
+    // The pace the video has when it is not slowed down, if that is enough.
+    for (const double common : kCommonRates) {
+        if (common * 2 != std::round(common * 2)) continue;  // 30 is as good as 29.97 for this, and safer.
+        if (std::abs(fastest - common) <= 0.01 * common && WorstLostFrames(times, common) == 0) {
+            return ToFrameRate(common);
+        }
+    }
+    // A multiple of the pace keeps the motion even: 60 for 30, 50 for 25.
+    if (steady || best != rate) {
+        const FrameRate pace = measured;
+        for (UINT32 multiple = 2; ToDouble(pace) * multiple <= 1.01 * limit &&
+                                  pace.numerator <= std::numeric_limits<UINT32>::max() / multiple;
+             ++multiple) {
+            const FrameRate faster = {pace.numerator * multiple, pace.denominator};
+            const size_t lost = WorstLostFrames(times, ToDouble(faster));
+            if (lost == 0) return faster;
+            if (lost < fewest) {
+                fewest = lost;
+                measured = faster;
+            }
+        }
+    }
     if (const size_t lost = WorstLostFrames(times, reportedRate); lost < fewest) {
         fewest = lost;
         measured = reported;
     }
     for (const double common : kCommonRates) {
         if (common > limit) break;
-        if (common * 2 != std::round(common * 2)) continue;  // 30 is as good as 29.97 for this, and safer.
+        if (common * 2 != std::round(common * 2)) continue;
         const size_t lost = WorstLostFrames(times, common);
         if (lost == 0) return ToFrameRate(common);
         if (lost < fewest) {
