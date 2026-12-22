@@ -487,6 +487,17 @@ TEST(ExifOrientationIsApplied) {
     }
 }
 
+TEST(LargeRotatedPhotoIsFast) {
+    TempDir dir;
+    SaveWithWic(Quadrants(3000, 2000).Get(), GUID_ContainerFormatJpeg, dir / L"photo.jpg", 6);
+    const ULONGLONG start = GetTickCount64();
+    const iris::FileResult result = Convert(dir / L"photo.jpg", Format::Bmp);
+    CHECK(GetTickCount64() - start < 5000);  // Decoding again for every few rows took far longer.
+    const Pixels p = Load(result.outputPath);
+    CHECK(p.width == 2000 && p.height == 3000);
+    CheckQuadrants(p, kBlue, kRed, kYellow, kGreen, 40);
+}
+
 TEST(OddDimensionsArePreserved) {
     TempDir dir;
     const std::wstring source = dir / L"odd.png";

@@ -236,9 +236,13 @@ HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image
         image.pixels = frame;
         return S_OK;
     }
+    // Encoders pull a few rows at a time and rotated rows are columns of the file,
+    // so without a decoded copy the codec would start over again and again.
+    ComPtr<IWICBitmap> decoded;
     ComPtr<IWICBitmapFlipRotator> rotator;
-    hr = factory->CreateBitmapFlipRotator(&rotator);
-    if (SUCCEEDED(hr)) hr = rotator->Initialize(frame.Get(), transform);
+    hr = factory->CreateBitmapFromSource(frame.Get(), WICBitmapCacheOnLoad, &decoded);
+    if (SUCCEEDED(hr)) hr = factory->CreateBitmapFlipRotator(&rotator);
+    if (SUCCEEDED(hr)) hr = rotator->Initialize(decoded.Get(), transform);
     if (FAILED(hr)) return hr;
     image.pixels = rotator;
     // Rotate90 and Rotate270 both set this bit; they swap the axes.
