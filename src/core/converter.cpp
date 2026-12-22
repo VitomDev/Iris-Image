@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <new>
+#include <set>
 #include <system_error>
 #include <thread>
 
@@ -142,6 +143,11 @@ std::vector<FileResult> ConvertFiles(const std::vector<std::wstring>& sourcePath
     std::vector<size_t> media;
     for (size_t i = 0; i < sourcePaths.size(); ++i) {
         (UsesMediaFoundation(sourcePaths[i], target) ? media : images).push_back(i);
+    }
+
+    std::set<std::wstring> folders;
+    for (const std::wstring& path : sourcePaths) {
+        if (folders.insert(path.substr(0, path.find_last_of(L"\\/") + 1)).second) DeleteStaleTempFiles(path);
     }
 
     const double total = static_cast<double>(sourcePaths.size());

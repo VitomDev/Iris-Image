@@ -777,6 +777,50 @@ TEST(BatchContinuesAfterRunningOutOfMemory) {
     CHECK(dir.Files().size() == 6 + 5);  // No temporary file left.
 }
 
+void SetAge(const std::wstring& path, ULONGLONG hours, DWORD attributes) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER time{{now.dwLowDateTime, now.dwHighDateTime}};
+    time.QuadPart -= hours * 3600 * 10000000;
+    const FILETIME old{time.LowPart, time.HighPart};
+    const HANDLE file = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    const BOOL ok = SetFileTime(file, nullptr, nullptr, &old);
+    CloseHandle(file);
+    CHECK(ok && SetFileAttributesW(path.c_str(), attributes));
+}
+
+TEST(StaleTemporaryFilesAreDeleted) {
+    CHECK(iris::IsGeneratedName(L".iris-0123456789abcdef.tmp", L".iris-", L".tmp"));
+    CHECK(!iris::IsGeneratedName(L".iris-0123456789abcde.tmp", L".iris-", L".tmp"));
+    CHECK(!iris::IsGeneratedName(L".iris-0123456789abcdeg.tmp", L".iris-", L".tmp"));
+
+    TempDir dir;
+    SaveImage(Quadrants(8, 8).Get(), Format::Png, dir / L"photo.png");
+    const struct {
+        const wchar_t* name;
+        ULONGLONG hours;
+        DWORD attributes;
+        bool deleted;
+    } cases[] = {{L".iris-00000000000000a1.tmp", 5, FILE_ATTRIBUTE_HIDDEN, true},
+                 {L".iris-00000000000000a2.tmp", 0, FILE_ATTRIBUTE_HIDDEN, false},  // Recent.
+                 {L".iris-00000000000000a3.tmp", 5, FILE_ATTRIBUTE_HIDDEN, false},  // In use.
+                 {L".iris-00000000000000a4.tmp", 5, FILE_ATTRIBUTE_NORMAL, false},  // Not hidden.
+                 {L".iris-notes.tmp", 5, FILE_ATTRIBUTE_HIDDEN, false},
+                 {L"iris-00000000000000a5.tmp", 5, FILE_ATTRIBUTE_HIDDEN, false}};
+    for (const auto& test : cases) {
+        WriteBytes(dir / test.name, "x", 1);
+        SetAge(dir / test.name, test.hours, test.attributes);
+    }
+    const HANDLE inUse = CreateFileW((dir / cases[2].name).c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                                     nullptr);
+    const std::vector<iris::FileResult> results = iris::ConvertFiles({dir / L"photo.png"}, Format::Bmp);
+    CloseHandle(inUse);
+    CHECK(results[0].outcome == Outcome::Converted);
+    for (const auto& test : cases) CHECK(Exists(dir / test.name) == !test.deleted);
+}
+
 // --- Video and audio tests -------------------------------------------------
 
 constexpr LONGLONG kSecond = 10000000;

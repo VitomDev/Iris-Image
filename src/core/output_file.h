@@ -16,6 +16,15 @@ std::wstring ToApiPath(const std::wstring& path);
 // index 0 and " (index)" otherwise, e.g. "photo (2).webp".
 std::wstring CandidateName(std::wstring_view sourcePath, std::wstring_view extension, int index);
 
+// True for "<prefix><token><suffix>" where the token is one of the random names
+// Iris generates: 16 lowercase hexadecimal digits.
+bool IsGeneratedName(std::wstring_view name, std::wstring_view prefix, std::wstring_view suffix);
+
+// Deletes the temporary files an interrupted conversion (a power cut, a killed
+// process) left in the folder of sourcePath. Files in use or less than an hour
+// old are left alone.
+void DeleteStaleTempFiles(std::wstring_view sourcePath);
+
 // A converted image being written next to its source.
 //
 // The image is encoded into a hidden temporary file in the destination folder
