@@ -11,6 +11,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <shlwapi.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
@@ -22,6 +23,7 @@
 #include <limits>
 #include <vector>
 
+#include "container.h"
 #include "errors.h"
 #include "output_file.h"
 
@@ -123,6 +125,7 @@ struct Source {
     ComPtr<IMFSourceReader> reader;
     ComPtr<SampleReader> samples;  // What "reader" gives its samples to.
     LONGLONG duration = 0;  // 0 when unknown.
+    std::vector<ULONGLONG> editLists;  // MOV and MP4: hidden from the reader.
 
     DWORD videoStream = kNoStream;
     // Frame size as shown, after the rotation stored in the file (phones record
@@ -135,22 +138,121 @@ struct Source {
     UINT32 rateDenominator = 1;
     UINT32 aspectNumerator = 1;  // Pixel aspect ratio.
     UINT32 aspectDenominator = 1;
+    std::vector<Edit> videoEdits;  // The parts that are shown; empty: all of it.
 
     DWORD audioStream = kNoStream;
     UINT32 sampleRate = 0;
     UINT32 channels = 0;
+    std::vector<Edit> audioEdits;
+};
+
+// Remembers the first failure of the output file. Media Foundation writes in the
+// background and can lose an error there (a disk that fills up and is freed a
+// moment later), which would leave a hole in a file reported as complete. The
+// file stream is buffered, so any call that may flush it can be the one failing.
+class CheckedStream
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          Microsoft::WRL::ChainInterfaces<IStream, ISequentialStream>> {
+public:
+    explicit CheckedStream(IStream* stream) : stream_(stream) {}
+    HRESULT failure() const { return failure_.load(); }
+
+    IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override {
+        return Check(stream_->Read(data, size, read));
+    }
+    IFACEMETHODIMP Write(const void* data, ULONG size, ULONG* written) override {
+        ULONG count = 0;
+        const HRESULT hr = stream_->Write(data, size, &count);
+        if (written) *written = count;
+        return Check(SUCCEEDED(hr) && count != size ? STG_E_MEDIUMFULL : hr);
+    }
+    IFACEMETHODIMP Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* position) override {
+        return Check(stream_->Seek(move, origin, position));
+    }
+    IFACEMETHODIMP SetSize(ULARGE_INTEGER size) override { return Check(stream_->SetSize(size)); }
+    IFACEMETHODIMP CopyTo(IStream* target, ULARGE_INTEGER size, ULARGE_INTEGER* read,
+                          ULARGE_INTEGER* written) override {
+        return Check(stream_->CopyTo(target, size, read, written));
+    }
+    IFACEMETHODIMP Commit(DWORD flags) override { return Check(stream_->Commit(flags)); }
+    IFACEMETHODIMP Revert() override { return stream_->Revert(); }
+    IFACEMETHODIMP LockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
+        return stream_->LockRegion(offset, size, type);
+    }
+    IFACEMETHODIMP UnlockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
+        return stream_->UnlockRegion(offset, size, type);
+    }
+    IFACEMETHODIMP Stat(STATSTG* stat, DWORD flags) override { return Check(stream_->Stat(stat, flags)); }
+    // A clone would write past the checks.
+    IFACEMETHODIMP Clone(IStream** clone) override {
+        *clone = nullptr;
+        return E_NOTIMPL;
+    }
+
+protected:
+    HRESULT Check(HRESULT hr) {
+        HRESULT none = S_OK;
+        if (FAILED(hr)) failure_.compare_exchange_strong(none, hr);
+        return hr;
+    }
+    ComPtr<IStream> stream_;
+
+private:
+    std::atomic<HRESULT> failure_{S_OK};
+};
+
+// The file of a MOV or MP4 video with its edit lists hidden. Media Foundation
+// follows only some of them, and gets most of those wrong; without them it always
+// gives the tracks as they are stored, and the edits are applied here.
+class EditlessStream final : public CheckedStream {
+public:
+    EditlessStream(IStream* file, std::vector<ULONGLONG> editLists)
+        : CheckedStream(file), editLists_(std::move(editLists)) {}
+
+    IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override {
+        ULARGE_INTEGER position{};
+        ULONG count = 0;
+        HRESULT hr = stream_->Seek(LARGE_INTEGER{}, STREAM_SEEK_CUR, &position);
+        if (SUCCEEDED(hr)) hr = stream_->Read(data, size, &count);
+        if (read) *read = count;
+        static constexpr char kUnused[] = {'f', 'r', 'e', 'e'};
+        for (const ULONGLONG at : editLists_) {
+            for (ULONGLONG i = 0; i < sizeof(kUnused); ++i) {
+                const ULONGLONG byte = at + i - position.QuadPart;  // Huge when before the position.
+                if (byte < count) static_cast<char*>(data)[byte] = kUnused[i];
+            }
+        }
+        return hr;
+    }
+
+private:
+    std::vector<ULONGLONG> editLists_;  // Where the type of each "edts" box is.
 };
 
 // Media Foundation does not take the \\?\ prefix in a URL, so files with a long
 // path are opened here and handed over as a stream, with their name because the
 // extension helps to recognize the format.
-HRESULT CreateReader(const std::wstring& path, IMFAttributes* attributes, ComPtr<IMFSourceReader>& reader) {
+HRESULT CreateReader(const std::wstring& path, const std::vector<ULONGLONG>& editLists, IMFAttributes* attributes,
+                     ComPtr<IMFSourceReader>& reader) {
     const std::wstring apiPath = ToApiPath(path);
-    if (apiPath == path) return MFCreateSourceReaderFromURL(path.c_str(), attributes, &reader);
+    if (apiPath == path && editLists.empty()) {
+        return MFCreateSourceReaderFromURL(path.c_str(), attributes, &reader);
+    }
     ComPtr<IMFByteStream> stream;
     ComPtr<IMFAttributes> origin;
-    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, apiPath.c_str(),
-                              &stream);
+    HRESULT hr = S_OK;
+    if (editLists.empty()) {
+        hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, apiPath.c_str(),
+                          &stream);
+    } else {
+        ComPtr<IStream> file;
+        hr = SHCreateStreamOnFileEx(apiPath.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE,
+                                    nullptr, &file);
+        if (FAILED(hr)) return hr;
+        const ComPtr<EditlessStream> editless = Microsoft::WRL::Make<EditlessStream>(file.Get(), editLists);
+        hr = editless ? MFCreateMFByteStreamOnStream(editless.Get(), &stream) : E_OUTOFMEMORY;
+    }
     if (SUCCEEDED(hr)) hr = stream.As(&origin);
     if (SUCCEEDED(hr)) {
         hr = origin->SetString(MF_BYTESTREAM_ORIGIN_NAME, path.substr(path.find_last_of(L"\\/") + 1).c_str());
@@ -178,7 +280,7 @@ std::vector<std::vector<LONGLONG>> SampleFrameTimes(const std::wstring& path, co
     constexpr size_t kFrames = 240;
     std::vector<std::vector<LONGLONG>> samples;
     ComPtr<IMFSourceReader> reader;
-    if (FAILED(CreateReader(path, nullptr, reader)) ||
+    if (FAILED(CreateReader(path, source.editLists, nullptr, reader)) ||
         FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
         FAILED(reader->SetStreamSelection(source.videoStream, TRUE))) {
         return samples;
@@ -263,7 +365,47 @@ FrameRate MeasureFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>
             isNtsc ? 1001u : 1000u};
 }
 
-HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
+// Whether the edits of the tracks that are used can be followed, and which track
+// is the first stream of its kind: the reader lists them from last to first.
+HRESULT UseTrack(MovIndex& index, bool video, size_t streams, std::vector<Edit>& edits) {
+    std::vector<MovTrack*> tracks;
+    for (MovTrack& track : index.tracks) {
+        if (track.video == video) tracks.push_back(&track);
+    }
+    if (tracks.empty() || streams == 0) return S_OK;
+    MovTrack& used = *tracks.back();
+    if (tracks.size() != streams) {
+        // Some track is missing from the reader. That matters if they differ.
+        for (const MovTrack* track : tracks) {
+            if (track->edits != used.edits || track->complexEdits) return kErrorEditedVideo;
+        }
+    }
+    if (used.complexEdits) return kErrorEditedVideo;
+    edits = std::move(used.edits);
+    return S_OK;
+}
+
+// Moves a video frame to the time it is shown at. False when it is cut out.
+// frameTime is how long it lasts: less than half a frame is not worth showing.
+bool MapFrame(const std::vector<Edit>& edits, LONGLONG frameTime, LONGLONG& time) {
+    if (edits.empty()) return true;
+    for (const Edit& edit : edits) {
+        if (time < edit.from - frameTime / 2 || time >= edit.to - frameTime / 2) continue;
+        time = std::max(time, edit.from) + edit.shift;
+        return true;
+    }
+    return false;
+}
+
+LONGLONG EditedDuration(const std::vector<Edit>& edits, LONGLONG duration) {
+    if (edits.empty() || duration == 0) return duration;
+    return std::max<LONGLONG>(0, std::min(edits.back().to, duration) + edits.back().shift);
+}
+
+HRESULT OpenSource(const std::wstring& path, bool useVideo, bool useAudio, Source& source) {
+    MovIndex index;
+    ReadMovIndex(path, index);
+    source.editLists = std::move(index.editListOffsets);
     ComPtr<IMFAttributes> attributes;
     source.samples = Microsoft::WRL::Make<SampleReader>();
     if (!source.samples) return E_OUTOFMEMORY;
@@ -271,7 +413,7 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
     if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, source.samples.Get());
     // Lets the reader convert, deinterlace and scale video to the type asked for.
     if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    if (SUCCEEDED(hr)) hr = CreateReader(path, attributes.Get(), source.reader);
+    if (SUCCEEDED(hr)) hr = CreateReader(path, source.editLists, attributes.Get(), source.reader);
     if (FAILED(hr)) return hr;
 
     PROPVARIANT duration;
@@ -283,6 +425,8 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
     }
     PropVariantClear(&duration);
 
+    size_t videoStreams = 0;
+    size_t audioStreams = 0;
     for (DWORD stream = 0;; ++stream) {
         ComPtr<IMFMediaType> type;
         hr = source.reader->GetNativeMediaType(stream, 0, &type);
@@ -290,6 +434,8 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
         if (FAILED(hr)) continue;  // A stream Windows cannot describe is simply not used.
         GUID major{};
         if (FAILED(type->GetGUID(MF_MT_MAJOR_TYPE, &major))) continue;
+        if (major == MFMediaType_Video) ++videoStreams;
+        if (major == MFMediaType_Audio) ++audioStreams;
 
         if (major == MFMediaType_Video && source.videoStream == kNoStream) {
             UINT32 width = 0;
@@ -323,12 +469,22 @@ HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
             if (source.channels == 0) source.channels = 2;
         }
     }
+    if (useVideo) {
+        hr = UseTrack(index, true, videoStreams, source.videoEdits);
+        if (FAILED(hr)) return hr;
+    }
+    if (useAudio) {
+        hr = UseTrack(index, false, audioStreams, source.audioEdits);
+        if (FAILED(hr)) return hr;
+    }
     if (useVideo && source.videoStream != kNoStream) {
         const FrameRate rate = ChooseFrameRate({source.rateNumerator, source.rateDenominator},
                                                SampleFrameTimes(path, source));
         source.rateNumerator = rate.numerator;
         source.rateDenominator = rate.denominator;
     }
+    source.duration = std::max(useVideo ? EditedDuration(source.videoEdits, source.duration) : 0,
+                               useAudio ? EditedDuration(source.audioEdits, source.duration) : 0);
     return source.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
 }
 
@@ -418,62 +574,42 @@ HRESULT CurrentType(const Source& source, DWORD stream, ComPtr<IMFMediaType>& ty
     return source.reader->GetCurrentMediaType(stream, &type);
 }
 
+// Splits decoded audio into the pieces that are played, at their times. format
+// is the type the reader gives it in.
+HRESULT CutAudio(const std::vector<Edit>& edits, IMFMediaType* format, IMFSample* sample, LONGLONG time,
+                 std::vector<ComPtr<IMFSample>>& pieces) {
+    pieces.clear();
+    const LONGLONG rate = MFGetAttributeUINT32(format, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+    const DWORD frameSize = MFGetAttributeUINT32(format, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
+    ComPtr<IMFMediaBuffer> buffer;
+    DWORD size = 0;
+    HRESULT hr = rate > 0 && frameSize > 0 ? sample->ConvertToContiguousBuffer(&buffer) : MF_E_INVALIDMEDIATYPE;
+    if (SUCCEEDED(hr)) hr = buffer->GetCurrentLength(&size);
+    if (FAILED(hr)) return hr;
+    const LONGLONG frames = size / frameSize;
+    const LONGLONG end = time + frames * kSecond / rate;
+    for (const Edit& edit : edits) {
+        if (edit.to <= time || edit.from >= end) continue;
+        const auto frameAt = [&](LONGLONG t) { return std::min(frames, ((t - time) * rate + kSecond / 2) / kSecond); };
+        const LONGLONG first = edit.from <= time ? 0 : frameAt(edit.from);
+        const LONGLONG last = edit.to >= end ? frames : frameAt(edit.to);
+        if (first >= last) continue;
+        ComPtr<IMFMediaBuffer> part;
+        ComPtr<IMFSample> piece;
+        hr = MFCreateMediaBufferWrapper(buffer.Get(), static_cast<DWORD>(first) * frameSize,
+                                        static_cast<DWORD>(last - first) * frameSize, &part);
+        if (SUCCEEDED(hr)) hr = part->SetCurrentLength(static_cast<DWORD>(last - first) * frameSize);
+        if (SUCCEEDED(hr)) hr = MFCreateSample(&piece);
+        if (SUCCEEDED(hr)) hr = piece->AddBuffer(part.Get());
+        if (SUCCEEDED(hr)) hr = piece->SetSampleTime(time + first * kSecond / rate + edit.shift);
+        if (SUCCEEDED(hr)) hr = piece->SetSampleDuration((last - first) * kSecond / rate);
+        if (FAILED(hr)) return hr;
+        pieces.push_back(piece);
+    }
+    return S_OK;
+}
+
 // --- MP4, M4A and MP3 --------------------------------------------------------
-
-// Remembers the first failure of the output file. Media Foundation writes in the
-// background and can lose an error there (a disk that fills up and is freed a
-// moment later), which would leave a hole in a file reported as complete. The
-// file stream is buffered, so any call that may flush it can be the one failing.
-class CheckedStream final
-    : public Microsoft::WRL::RuntimeClass<
-          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
-          Microsoft::WRL::ChainInterfaces<IStream, ISequentialStream>> {
-public:
-    explicit CheckedStream(IStream* stream) : stream_(stream) {}
-    HRESULT failure() const { return failure_.load(); }
-
-    IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override {
-        return Check(stream_->Read(data, size, read));
-    }
-    IFACEMETHODIMP Write(const void* data, ULONG size, ULONG* written) override {
-        ULONG count = 0;
-        const HRESULT hr = stream_->Write(data, size, &count);
-        if (written) *written = count;
-        return Check(SUCCEEDED(hr) && count != size ? STG_E_MEDIUMFULL : hr);
-    }
-    IFACEMETHODIMP Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* position) override {
-        return Check(stream_->Seek(move, origin, position));
-    }
-    IFACEMETHODIMP SetSize(ULARGE_INTEGER size) override { return Check(stream_->SetSize(size)); }
-    IFACEMETHODIMP CopyTo(IStream* target, ULARGE_INTEGER size, ULARGE_INTEGER* read,
-                          ULARGE_INTEGER* written) override {
-        return Check(stream_->CopyTo(target, size, read, written));
-    }
-    IFACEMETHODIMP Commit(DWORD flags) override { return Check(stream_->Commit(flags)); }
-    IFACEMETHODIMP Revert() override { return stream_->Revert(); }
-    IFACEMETHODIMP LockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
-        return stream_->LockRegion(offset, size, type);
-    }
-    IFACEMETHODIMP UnlockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
-        return stream_->UnlockRegion(offset, size, type);
-    }
-    IFACEMETHODIMP Stat(STATSTG* stat, DWORD flags) override { return Check(stream_->Stat(stat, flags)); }
-    // A clone would write past the checks.
-    IFACEMETHODIMP Clone(IStream** clone) override {
-        *clone = nullptr;
-        return E_NOTIMPL;
-    }
-
-private:
-    HRESULT Check(HRESULT hr) {
-        HRESULT none = S_OK;
-        if (FAILED(hr)) failure_.compare_exchange_strong(none, hr);
-        return hr;
-    }
-
-    ComPtr<IStream> stream_;
-    std::atomic<HRESULT> failure_{S_OK};
-};
 
 struct WriterPlan {
     GUID container = GUID_NULL;
@@ -593,6 +729,13 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
 
     bool videoDone = videoOut == kNoStream;
     bool audioDone = audioOut == kNoStream;
+    const LONGLONG frameTime = kSecond * source.rateDenominator / source.rateNumerator;
+    ComPtr<IMFMediaType> pcm;
+    if (audioOut != kNoStream) {
+        hr = CurrentType(source, source.audioStream, pcm);
+        if (FAILED(hr)) return hr;
+    }
+    std::vector<ComPtr<IMFSample>> pieces;
     Clock clock;
     while (!videoDone || !audioDone) {
         if (progress.Canceled()) return kErrorCanceled;
@@ -610,6 +753,25 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
         const DWORD out = isVideo ? videoOut : audioOut;
         if (out == kNoStream) continue;
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) (isVideo ? videoDone : audioDone) = true;
+        const std::vector<Edit>& edits = isVideo ? source.videoEdits : source.audioEdits;
+        if (!edits.empty() && time >= edits.back().to) {  // The rest is cut out.
+            // The stream stays selected: turning it off while the reader works ahead
+            // makes the next read fail now and then.
+            (isVideo ? videoDone : audioDone) = true;
+            continue;
+        }
+        if (sample && !isVideo && !edits.empty()) {
+            hr = CutAudio(edits, pcm.Get(), sample.Get(), time, pieces);
+            for (const ComPtr<IMFSample>& piece : pieces) {
+                if (SUCCEEDED(hr)) hr = piece->GetSampleTime(&time);
+                if (SUCCEEDED(hr)) hr = piece->SetSampleTime(clock.Adjust(time));
+                if (SUCCEEDED(hr)) hr = writer->WriteSample(out, piece.Get());
+            }
+            if (FAILED(hr)) return hr;
+            ReportTime(source, progress, time);
+            continue;
+        }
+        if (!MapFrame(edits, isVideo ? frameTime : 0, time)) continue;
         if (flags & MF_SOURCE_READERF_STREAMTICK) {
             hr = writer->SendStreamTick(out, clock.Adjust(time));
             if (FAILED(hr)) return hr;
@@ -691,6 +853,7 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
     if (FAILED(hr)) return hr;
     constexpr uint64_t kMaxData = 0xFFFFFFFFull - 44;
     uint64_t dataSize = 0;
+    std::vector<ComPtr<IMFSample>> pieces;
     for (;;) {
         if (progress.Canceled()) return kErrorCanceled;
         DWORD stream = 0;
@@ -700,11 +863,18 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
         hr = source.samples->Read(source.reader.Get(), source.audioStream, progress, stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
-        if (sample) {
+        pieces.clear();
+        if (sample && source.audioEdits.empty()) {
+            pieces.push_back(sample);
+        } else if (sample) {
+            hr = CutAudio(source.audioEdits, type.Get(), sample.Get(), time, pieces);
+            if (FAILED(hr)) return hr;
+        }
+        for (const ComPtr<IMFSample>& piece : pieces) {
             ComPtr<IMFMediaBuffer> buffer;
             BYTE* data = nullptr;
             DWORD length = 0;
-            hr = sample->ConvertToContiguousBuffer(&buffer);
+            hr = piece->ConvertToContiguousBuffer(&buffer);
             if (SUCCEEDED(hr)) hr = buffer->Lock(&data, nullptr, &length);
             if (FAILED(hr)) return hr;
             if (dataSize + length > kMaxData) {
@@ -718,6 +888,7 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
             ReportTime(source, progress, time);
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (!source.audioEdits.empty() && time >= source.audioEdits.back().to) break;
     }
     // A data chunk must have an even size; 16-bit samples always do.
     return WriteWavHeader(output, sampleRate, channels, static_cast<UINT32>(dataSize));
@@ -902,7 +1073,7 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
     MediaFoundation mediaFoundation;
     if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
     Source source;
-    HRESULT hr = OpenSource(sourcePath, target == Format::Mp4, source);
+    HRESULT hr = OpenSource(sourcePath, target == Format::Mp4, true, source);
     if (FAILED(hr)) return hr;
 
     WriterPlan plan;
@@ -922,12 +1093,12 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
             plan.audioSubtype = MFAudioFormat_MP3;
             break;
         case Format::Wav:
-            if (source.audioStream == kNoStream) return kErrorNoAudio;
+            if (source.audioStream == kNoStream) break;
             return ConvertToWav(source, output, progress);
         default:
             return kErrorWrongKind;
     }
-    if (plan.audioSubtype != GUID_NULL && source.audioStream == kNoStream) return kErrorNoAudio;
+    if (target != Format::Mp4 && source.audioStream == kNoStream) return kErrorNoAudio;
 
     // Hardware encoders are much faster, but a few fail on some inputs; then
     // the conversion starts over with the encoders built into Windows.
@@ -936,7 +1107,7 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
         progress.Report(0.0);
         Source retry;
         hr = ResetStream(output);
-        if (SUCCEEDED(hr)) hr = OpenSource(sourcePath, true, retry);
+        if (SUCCEEDED(hr)) hr = OpenSource(sourcePath, true, true, retry);
         if (SUCCEEDED(hr)) hr = Transcode(retry, plan, output, false, progress);
     }
     return hr;
@@ -947,7 +1118,7 @@ HRESULT ConvertVideoToGif(IWICImagingFactory* factory, const std::wstring& sourc
     MediaFoundation mediaFoundation;
     if (FAILED(mediaFoundation.hr())) return mediaFoundation.hr();
     Source source;
-    HRESULT hr = OpenSource(sourcePath, true, source);
+    HRESULT hr = OpenSource(sourcePath, true, false, source);
     if (FAILED(hr)) return hr;
     if (source.videoStream == kNoStream) return kErrorNoVideo;
     if (source.duration > kGifMaxDuration + kGifDurationSlack) return kErrorTooLongForGif;
@@ -988,7 +1159,8 @@ HRESULT ConvertVideoToGif(IWICImagingFactory* factory, const std::wstring& sourc
         hr = source.samples->Read(source.reader.Get(), source.videoStream, progress, stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
-        if (sample) {
+        if (!source.videoEdits.empty() && time >= source.videoEdits.back().to) break;
+        if (sample && MapFrame(source.videoEdits, kSecond * source.rateDenominator / source.rateNumerator, time)) {
             if (start < 0) start = time;
             const LONGLONG relative = time - start;
             if (relative >= kGifMaxDuration + kGifDurationSlack) return kErrorTooLongForGif;

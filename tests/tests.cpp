@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/container.h"
 #include "core/converter.h"
 #include "core/errors.h"
 #include "core/formats.h"
@@ -1252,6 +1253,170 @@ TEST(FrameRateMatchesTheFrames) {
     // Too little to tell.
     CHECK(choose({30, 1}, {}) == 30.0);
     CHECK(choose({30, 1}, {{0, 0, 0}}) == 30.0);
+}
+
+void Append(std::vector<BYTE>& to, const std::vector<BYTE>& bytes) { to.insert(to.end(), bytes.begin(), bytes.end()); }
+
+std::vector<BYTE> BigEndian(uint64_t value, int size) {
+    std::vector<BYTE> bytes;
+    for (int i = size - 1; i >= 0; --i) bytes.push_back(static_cast<BYTE>(value >> 8 * i));
+    return bytes;
+}
+
+struct EditEntry {
+    double seconds;
+    double mediaTime;  // Negative: nothing is shown.
+    double rate = 1.0;
+};
+
+// Rewrites the edit list of the video or audio track of an MP4 file.
+void SetEdits(const std::wstring& path, const char* handler, const std::vector<EditEntry>& edits) {
+    using Boxes = std::vector<std::pair<std::string, std::vector<BYTE>>>;
+    auto get32 = [](const std::vector<BYTE>& bytes, size_t at) {
+        return UINT32{bytes[at]} << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3];
+    };
+    auto split = [&](const std::vector<BYTE>& bytes) {
+        Boxes boxes;
+        for (size_t at = 0; at + 8 <= bytes.size();) {
+            size_t size = get32(bytes, at);
+            size_t header = 8;
+            if (size == 1) {
+                size = get32(bytes, at + 12);
+                header = 16;
+            }
+            CHECK(size >= header && at + size <= bytes.size());
+            boxes.emplace_back(std::string(bytes.begin() + at + 4, bytes.begin() + at + 8),
+                               std::vector<BYTE>(bytes.begin() + at + header, bytes.begin() + at + size));
+            at += size;
+        }
+        return boxes;
+    };
+    auto pack = [](const Boxes& boxes) {
+        std::vector<BYTE> bytes;
+        for (const auto& [type, data] : boxes) {
+            Append(bytes, BigEndian(data.size() + 8, 4));
+            Append(bytes, {type.begin(), type.end()});
+            Append(bytes, data);
+        }
+        return bytes;
+    };
+    auto find = [](Boxes& boxes, const char* type) -> std::vector<BYTE>& {
+        for (auto& [name, data] : boxes) {
+            if (name == type) return data;
+        }
+        throw Failure{std::string("no box ") + type};
+    };
+
+    const std::vector<BYTE> file = ReadBytes(path);
+    Boxes boxes = split(file);
+    // Only the last box may change its size: the others hold the frames.
+    CHECK(boxes.back().first == "moov");
+    const size_t start = file.size() - boxes.back().second.size() - 8;
+    Boxes movie = split(boxes.back().second);
+    const UINT32 movieScale = get32(find(movie, "mvhd"), find(movie, "mvhd")[0] ? 20 : 12);
+    for (auto& [type, data] : movie) {
+        if (type != "trak") continue;
+        Boxes track = split(data);
+        Boxes media = split(find(track, "mdia"));
+        const std::vector<BYTE>& kind = find(media, "hdlr");
+        if (std::memcmp(kind.data() + 8, handler, 4) != 0) continue;
+        const UINT32 scale = get32(find(media, "mdhd"), find(media, "mdhd")[0] ? 20 : 12);
+        std::vector<BYTE> list = BigEndian(edits.size(), 8);
+        for (const EditEntry& edit : edits) {
+            Append(list, BigEndian(static_cast<UINT32>(edit.seconds * movieScale), 4));
+            Append(list, BigEndian(edit.mediaTime < 0 ? 0xFFFFFFFF : static_cast<UINT32>(edit.mediaTime * scale), 4));
+            Append(list, BigEndian(static_cast<UINT32>(edit.rate * 65536), 4));
+        }
+        std::erase_if(track, [](const auto& box) { return box.first == "edts"; });
+        track.insert(track.begin() + 1, {"edts", pack({{"elst", list}})});
+        data = pack(track);
+    }
+    std::vector<BYTE> edited(file.begin(), file.begin() + start);
+    Append(edited, pack({{"moov", pack(movie)}}));
+    WriteBytes(path, edited.data(), edited.size());
+}
+
+// When the first and the last sample of a kind start, in seconds.
+std::pair<double, double> SampleSpan(const std::wstring& path, bool video) {
+    MediaFoundationScope mediaFoundation;
+    ComPtr<IMFSourceReader> reader;
+    CHECK_HR(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader));
+    const DWORD stream = static_cast<DWORD>(video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM
+                                                  : MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+    CHECK_HR(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE));
+    CHECK_HR(reader->SetStreamSelection(stream, TRUE));
+    std::pair<double, double> span{-1, -1};
+    for (DWORD flags = 0; !(flags & MF_SOURCE_READERF_ENDOFSTREAM);) {
+        LONGLONG time = 0;
+        ComPtr<IMFSample> sample;
+        CHECK_HR(reader->ReadSample(stream, 0, nullptr, &flags, &time, &sample));
+        if (!sample) continue;
+        if (span.first < 0) span.first = static_cast<double>(time) / kSecond;
+        span.second = static_cast<double>(time) / kSecond;
+    }
+    return span;
+}
+
+TEST(EditListsAreFollowed) {
+    TempDir dir;
+    const std::wstring original = dir / L"original.mp4";
+    MakeVideo(original, {.fps = 10, .frames = 40});
+    const std::wstring source = dir / L"edited.mov";
+    auto edit = [&](const std::vector<EditEntry>& video, const std::vector<EditEntry>& audio) {
+        CHECK(CopyFileW(original.c_str(), source.c_str(), FALSE));
+        SetEdits(source, "vide", video);
+        SetEdits(source, "soun", audio);
+    };
+
+    edit({{4, 0}}, {{1.5, -1}, {2.5, 0}});  // The sound starts later.
+    iris::FileResult result = Convert(source, Format::Mp4);
+    CHECK_HR(result.error);
+    CHECK(Near(SampleSpan(result.outputPath, true).first, 0.0, 0.01));
+    CHECK(Near(SampleSpan(result.outputPath, true).second, 3.9, 0.01));
+    CHECK(Near(SampleSpan(result.outputPath, false).first, 1.5, 0.05));
+    CHECK(Near(SampleSpan(result.outputPath, false).second, 4.0, 0.06));
+
+    edit({{2, 1}}, {{2, 1}});  // Trimmed at both ends.
+    result = Convert(source, Format::Mp4);
+    CHECK_HR(result.error);
+    CHECK(Near(SampleSpan(result.outputPath, true).first, 0.0, 0.01));
+    CHECK(Near(SampleSpan(result.outputPath, true).second, 1.9, 0.01));
+    CHECK(Near(SampleSpan(result.outputPath, false).second, 2.0, 0.06));
+    result = Convert(source, Format::Wav);
+    CHECK_HR(result.error);
+    CHECK(Near(Probe(result.outputPath).seconds, 2.0, 0.001));
+
+    edit({{1, 0}, {1, 3}}, {{1, 0}, {1, 3}});  // A piece cut out of the middle.
+    result = Convert(source, Format::Mp4);
+    CHECK_HR(result.error);
+    CHECK(Near(SampleSpan(result.outputPath, true).second, 1.9, 0.01));
+    CHECK(Near(SampleSpan(result.outputPath, false).second, 2.0, 0.06));
+
+    // Anything else is refused, not converted wrong.
+    edit({{4, 0, 0.5}}, {{4, 0}});
+    CHECK(Convert(source, Format::Mp4).error == iris::kErrorEditedVideo);
+    CHECK(Convert(source, Format::Gif).error == iris::kErrorEditedVideo);
+    CHECK_HR(Convert(source, Format::M4a).error);  // The sound is as it was.
+    edit({{1, 2}, {1, 0}}, {{2, 0}});
+    CHECK(Convert(source, Format::Mp4).error == iris::kErrorEditedVideo);
+}
+
+TEST(DamagedMovIndexesAreRejected) {
+    TempDir dir;
+    MakeVideo(dir / L"good.mp4", {.frames = 5});
+    const std::vector<BYTE> good = ReadBytes(dir / L"good.mp4");
+    iris::MovIndex index;
+    CHECK(iris::ReadMovIndex(dir / L"good.mp4", index));
+    CHECK(index.tracks.size() == 2);
+    // Whatever is wrong with the index, reading it must end and stay inside it.
+    for (size_t at = good.size() - std::min<size_t>(good.size(), 1500); at < good.size(); at += 3) {
+        std::vector<BYTE> bad = good;
+        bad[at] ^= 0xFF;
+        WriteBytes(dir / L"bad.mp4", bad.data(), bad.size());
+        iris::MovIndex ignored;
+        iris::ReadMovIndex(dir / L"bad.mp4", ignored);
+    }
+    CHECK(!iris::ReadMovIndex(dir / L"missing.mp4", index));
 }
 
 // A memory stream whose nth write fails once, like a disk that is full for a moment.

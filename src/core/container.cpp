@@ -1,0 +1,208 @@
+// Reads the index of MOV and MP4 files (ISO/IEC 14496-12). Every size and count
+// in the file is checked, because files can be damaged or made to look valid.
+
+#include "container.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
+#include "output_file.h"
+
+namespace iris {
+namespace {
+
+constexpr LONGLONG kSecond = 10000000;
+constexpr ULONGLONG kMaxIndexSize = 256ull << 20;
+constexpr LONGLONG kForever = std::numeric_limits<LONGLONG>::max() / 4;
+
+class File {
+public:
+    explicit File(const std::wstring& path)
+        : handle_(CreateFileW(ToApiPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~File() {
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+    }
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+
+    // Reads up to size bytes and returns how many there were.
+    size_t Read(ULONGLONG offset, void* data, size_t size) const {
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD read = 0;
+        if (handle_ == INVALID_HANDLE_VALUE || !SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) ||
+            !ReadFile(handle_, data, static_cast<DWORD>(size), &read, nullptr)) {
+            return 0;
+        }
+        return read;
+    }
+    ULONGLONG Size() const {
+        LARGE_INTEGER size{};
+        return handle_ != INVALID_HANDLE_VALUE && GetFileSizeEx(handle_, &size) ? size.QuadPart : 0;
+    }
+
+private:
+    HANDLE handle_;
+};
+
+uint32_t Get32(const BYTE* p) {
+    return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 |
+           p[3];
+}
+uint64_t Get64(const BYTE* p) { return static_cast<uint64_t>(Get32(p)) << 32 | Get32(p + 4); }
+
+constexpr uint32_t Type(const char (&name)[5]) {
+    return static_cast<uint32_t>(name[0]) << 24 | static_cast<uint32_t>(name[1]) << 16 |
+           static_cast<uint32_t>(name[2]) << 8 | static_cast<uint32_t>(name[3]);
+}
+
+// The contents of a box, inside the index held in memory.
+struct Box {
+    const BYTE* data = nullptr;
+    size_t size = 0;
+};
+
+// Calls visit(type, contents) for each box inside another one.
+template <typename Visit>
+void ForEachBox(Box parent, Visit visit) {
+    while (parent.size >= 8) {
+        uint64_t size = Get32(parent.data);
+        size_t header = 8;
+        if (size == 1 && parent.size >= 16) {
+            size = Get64(parent.data + 8);
+            header = 16;
+        } else if (size == 0) {
+            size = parent.size;
+        }
+        if (size < header || size > parent.size) return;
+        visit(Get32(parent.data + 4), Box{parent.data + header, static_cast<size_t>(size) - header});
+        parent.data += size;
+        parent.size -= static_cast<size_t>(size);
+    }
+}
+
+Box FindBox(Box parent, uint32_t type) {
+    Box found;
+    ForEachBox(parent, [&](uint32_t t, Box box) {
+        if (t == type && !found.data) found = box;
+    });
+    return found;
+}
+
+// Time scale of an "mvhd" or "mdhd" box: units per second. 0 when missing.
+uint32_t TimeScale(Box box) {
+    const size_t at = box.size > 0 && box.data[0] == 1 ? 20 : 12;
+    return box.size >= at + 4 ? Get32(box.data + at) : 0;
+}
+
+LONGLONG ToTime(int64_t units, uint32_t scale) {
+    const int64_t whole = units / scale;
+    if (whole > kForever / kSecond) return kForever;
+    if (whole < -kForever / kSecond) return -kForever;
+    return whole * kSecond + units % scale * kSecond / scale;
+}
+
+// A table is a version and flags, a count and that many entries.
+size_t TableCount(Box box, size_t entrySize) {
+    if (box.size < 8) return 0;
+    return std::min<size_t>(Get32(box.data + 4), (box.size - 8) / entrySize);
+}
+
+void ReadEdits(Box list, uint32_t movieScale, uint32_t mediaScale, MovTrack& track) {
+    const bool wide = list.size > 0 && list.data[0] == 1;
+    const size_t entrySize = wide ? 20 : 12;
+    const size_t count = TableCount(list, entrySize);
+    LONGLONG shown = 0;  // Time already filled by the entries before.
+    bool gap = false;
+    for (size_t i = 0; i < count; ++i) {
+        const BYTE* entry = list.data + 8 + i * entrySize;
+        const uint64_t units = wide ? Get64(entry) : Get32(entry);
+        const int64_t mediaTime =
+            wide ? static_cast<int64_t>(Get64(entry + 8)) : static_cast<int32_t>(Get32(entry + 4));
+        const uint32_t rate = Get32(entry + (wide ? 16 : 8));
+        const LONGLONG duration = ToTime(static_cast<int64_t>(std::min<uint64_t>(units, INT64_MAX)), movieScale);
+        if (mediaTime < 0) {  // Nothing is shown: a delay when it comes first.
+            gap = gap || !track.edits.empty();
+            shown = std::min(shown + duration, kForever);
+            continue;
+        }
+        if (units == 0 && i + 1 < count) continue;
+        const LONGLONG from = ToTime(mediaTime, mediaScale);
+        // A duration of 0 stands for the rest of the track.
+        const LONGLONG to = units == 0 ? kForever : std::min(from + duration, kForever);
+        if (rate != 0x10000 || gap || (!track.edits.empty() && from + kSecond / 1000 < track.edits.back().to)) {
+            track.complexEdits = true;
+        }
+        const bool continues =
+            !track.edits.empty() && !gap && std::abs(from - track.edits.back().to) <= kSecond / 1000;
+        if (continues) {
+            track.edits.back().to = to;
+        } else {
+            track.edits.push_back({from, to, shown - from});
+        }
+        shown = std::min(shown + duration, kForever);
+    }
+}
+
+}  // namespace
+
+bool ReadMovIndex(const std::wstring& path, MovIndex& index) {
+    const File file(path);
+    const ULONGLONG fileSize = file.Size();
+    std::vector<BYTE> data;
+    ULONGLONG dataOffset = 0;
+    // Find the "moov" box among the ones that make up the file.
+    ULONGLONG offset = 0;
+    for (int boxes = 0; data.empty(); ++boxes) {
+        BYTE header[16];
+        const size_t read = file.Read(offset, header, sizeof(header));
+        if (read < 8 || boxes == 1000) return false;
+        const uint32_t type = Get32(header + 4);
+        ULONGLONG size = Get32(header);
+        size_t headerSize = 8;
+        if (size == 1 && read == 16) {
+            size = Get64(header + 8);
+            headerSize = 16;
+        } else if (size == 0) {
+            size = fileSize - offset;
+        }
+        if (size < headerSize || size > fileSize - offset) return false;
+        // Anything else at the beginning is not one of these files.
+        if (boxes == 0 && type != Type("ftyp") && type != Type("moov") && type != Type("mdat") &&
+            type != Type("wide") && type != Type("free") && type != Type("skip") && type != Type("pnot")) {
+            return false;
+        }
+        if (type == Type("moov")) {
+            if (size == headerSize || size - headerSize > kMaxIndexSize) return false;
+            data.resize(static_cast<size_t>(size) - headerSize);
+            dataOffset = offset + headerSize;
+            if (file.Read(dataOffset, data.data(), data.size()) != data.size()) return false;
+        }
+        offset += size;
+    }
+
+    const Box movie{data.data(), data.size()};
+    const uint32_t movieScale = TimeScale(FindBox(movie, Type("mvhd")));
+    if (movieScale == 0) return false;
+    ForEachBox(movie, [&](uint32_t type, Box box) {
+        if (type != Type("trak")) return;
+        const Box edits = FindBox(box, Type("edts"));
+        if (edits.data) index.editListOffsets.push_back(dataOffset + (edits.data - data.data()) - 4);
+
+        const Box media = FindBox(box, Type("mdia"));
+        const Box handler = FindBox(media, Type("hdlr"));
+        const uint32_t scale = TimeScale(FindBox(media, Type("mdhd")));
+        if (handler.size < 12 || scale == 0) return;
+        const uint32_t kind = Get32(handler.data + 8);
+        if (kind != Type("vide") && kind != Type("soun")) return;
+        MovTrack track;
+        track.video = kind == Type("vide");
+        ReadEdits(FindBox(edits, Type("elst")), movieScale, scale, track);
+        index.tracks.push_back(std::move(track));
+    });
+    return true;
+}
+
+}  // namespace iris
