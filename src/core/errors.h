@@ -16,6 +16,7 @@ inline constexpr HRESULT kErrorNoVideo = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_I
 inline constexpr HRESULT kErrorNoAudio = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0207);
 inline constexpr HRESULT kErrorTooLongForGif = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0208);
 inline constexpr HRESULT kErrorTooLargeForWav = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0209);
+inline constexpr HRESULT kErrorStalled = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x020C);
 inline constexpr HRESULT kErrorCanceled = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 
 // Short, user-facing description of a conversion failure.

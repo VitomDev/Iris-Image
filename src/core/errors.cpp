@@ -35,6 +35,8 @@ std::wstring DescribeError(HRESULT hr) {
             return L"Only videos up to 60 seconds long can become GIFs.";
         case kErrorTooLargeForWav:
             return L"The audio is too long for a WAV file (4 GB at most).";
+        case kErrorStalled:
+            return L"Windows stopped responding while reading this file.";
         case kErrorCanceled:
             return L"Canceled.";
         case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:

@@ -52,8 +52,76 @@ private:
     HRESULT hr_;
 };
 
+// Reads decoded samples one at a time without ever waiting for good: some files
+// leave a decoder waiting for data that never comes, and then not even canceling
+// would work.
+class SampleReader final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                                          IMFSourceReaderCallback> {
+public:
+    ~SampleReader() override {
+        if (arrived_) CloseHandle(arrived_);
+    }
+
+    HRESULT Read(IMFSourceReader* reader, DWORD from, const MediaProgress& progress, DWORD& stream, DWORD& flags,
+                 LONGLONG& time, ComPtr<IMFSample>& sample) {
+        constexpr DWORD kPoll = 100;
+        constexpr ULONGLONG kLongestWait = 60000;
+        if (!arrived_) return E_OUTOFMEMORY;
+        const HRESULT hr = reader->ReadSample(from, 0, nullptr, nullptr, nullptr, nullptr);
+        if (FAILED(hr)) return hr;
+        waiting_ = true;
+        const ULONGLONG start = GetTickCount64();
+        while (WaitForSingleObject(arrived_, kPoll) != WAIT_OBJECT_0) {
+            if (progress.Canceled()) return kErrorCanceled;
+            if (GetTickCount64() - start > kLongestWait) return kErrorStalled;
+        }
+        waiting_ = false;
+        stream = stream_;
+        flags = flags_;
+        time = time_;
+        sample = std::move(sample_);
+        return hr_;
+    }
+
+    // A read was given up while it was under way.
+    bool waiting() const { return waiting_; }
+
+    IFACEMETHODIMP OnReadSample(HRESULT hr, DWORD stream, DWORD flags, LONGLONG time, IMFSample* sample) override {
+        hr_ = hr;
+        stream_ = stream;
+        flags_ = flags;
+        time_ = time;
+        sample_ = sample;
+        SetEvent(arrived_);
+        return S_OK;
+    }
+    IFACEMETHODIMP OnFlush(DWORD) override { return S_OK; }
+    IFACEMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+
+private:
+    // Only one read is under way at a time, and the event hands its result over.
+    HANDLE arrived_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    bool waiting_ = false;
+    HRESULT hr_ = S_OK;
+    DWORD stream_ = 0;
+    DWORD flags_ = 0;
+    LONGLONG time_ = 0;
+    ComPtr<IMFSample> sample_;
+};
+
 struct Source {
+    Source() = default;
+    // Releasing a reader waits for its decoders. One that is stuck would never
+    // finish, so it is left behind: this process ends soon after.
+    ~Source() {
+        if (samples && samples->waiting()) reader.Detach();
+    }
+    Source(const Source&) = delete;
+    Source& operator=(const Source&) = delete;
+
     ComPtr<IMFSourceReader> reader;
+    ComPtr<SampleReader> samples;  // What "reader" gives its samples to.
     LONGLONG duration = 0;  // 0 when unknown.
 
     DWORD videoStream = kNoStream;
@@ -197,7 +265,10 @@ FrameRate MeasureFrameRate(FrameRate reported, std::vector<std::vector<LONGLONG>
 
 HRESULT OpenSource(const std::wstring& path, bool useVideo, Source& source) {
     ComPtr<IMFAttributes> attributes;
-    HRESULT hr = MFCreateAttributes(&attributes, 1);
+    source.samples = Microsoft::WRL::Make<SampleReader>();
+    if (!source.samples) return E_OUTOFMEMORY;
+    HRESULT hr = MFCreateAttributes(&attributes, 2);
+    if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, source.samples.Get());
     // Lets the reader convert, deinterlace and scale video to the type asked for.
     if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     if (SUCCEEDED(hr)) hr = CreateReader(path, attributes.Get(), source.reader);
@@ -530,8 +601,8 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
         DWORD flags = 0;
         LONGLONG time = 0;
         ComPtr<IMFSample> sample;
-        hr = source.reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), 0, &stream, &flags,
-                                       &time, &sample);
+        hr = source.samples->Read(source.reader.Get(), static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), progress,
+                                  stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
 
@@ -622,10 +693,11 @@ HRESULT ConvertToWav(Source& source, IStream* output, const MediaProgress& progr
     uint64_t dataSize = 0;
     for (;;) {
         if (progress.Canceled()) return kErrorCanceled;
+        DWORD stream = 0;
         DWORD flags = 0;
         LONGLONG time = 0;
         ComPtr<IMFSample> sample;
-        hr = source.reader->ReadSample(source.audioStream, 0, nullptr, &flags, &time, &sample);
+        hr = source.samples->Read(source.reader.Get(), source.audioStream, progress, stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
         if (sample) {
@@ -860,7 +932,7 @@ HRESULT ConvertMedia(const std::wstring& sourcePath, Format target, IStream* out
     // Hardware encoders are much faster, but a few fail on some inputs; then
     // the conversion starts over with the encoders built into Windows.
     hr = Transcode(source, plan, output, true, progress);
-    if (FAILED(hr) && hr != kErrorCanceled && plan.video) {
+    if (FAILED(hr) && hr != kErrorCanceled && hr != kErrorStalled && plan.video) {
         progress.Report(0.0);
         Source retry;
         hr = ResetStream(output);
@@ -909,10 +981,11 @@ HRESULT ConvertVideoToGif(IWICImagingFactory* factory, const std::wstring& sourc
     LONGLONG end = 0;  // When the pending frame stops showing.
     for (;;) {
         if (progress.Canceled()) return kErrorCanceled;
+        DWORD stream = 0;
         DWORD flags = 0;
         LONGLONG time = 0;
         ComPtr<IMFSample> sample;
-        hr = source.reader->ReadSample(source.videoStream, 0, nullptr, &flags, &time, &sample);
+        hr = source.samples->Read(source.reader.Get(), source.videoStream, progress, stream, flags, time, sample);
         if (FAILED(hr)) return hr;
         if (flags & MF_SOURCE_READERF_ERROR) return E_FAIL;
         if (sample) {
