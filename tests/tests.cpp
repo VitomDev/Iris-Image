@@ -430,6 +430,24 @@ TEST(IndexedImagesKeepTransparency) {
     CHECK(!decoded.hasAlpha);
 }
 
+TEST(GifFrameIsPlacedOnItsCanvas) {
+    TempDir dir;
+    // An 8x8 GIF whose first frame is a blue 4x4 square at (2, 3).
+    constexpr BYTE kGif[] = {0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x08, 0x00, 0x08, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x00,
+                             0x00, 0x00, 0x00, 0xFF, 0x2C, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x02,
+                             0x0A, 0x4C, 0x98, 0x30, 0x61, 0xC2, 0x84, 0x09, 0x13, 0x26, 0x05, 0x00, 0x3B};
+    WriteBytes(dir / L"small.gif", kGif, sizeof(kGif));
+    const Pixels png = Load(Convert(dir / L"small.gif", Format::Png).outputPath);
+    CHECK(png.width == 8 && png.height == 8);
+    for (UINT y = 0; y < 8; ++y) {
+        for (UINT x = 0; x < 8; ++x) {
+            const bool inside = x >= 2 && x < 6 && y >= 3 && y < 7;
+            CHECK(Near(png.At(x, y), inside ? kBlue : kClear, 0));
+        }
+    }
+    CHECK(Near(Load(Convert(dir / L"small.gif", Format::Bmp).outputPath).At(0, 0), kClear, 0));
+}
+
 TEST(IcoIsValidMultiSizeIcon) {
     TempDir dir;
     const std::wstring source = dir / L"logo.png";

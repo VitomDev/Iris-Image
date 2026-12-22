@@ -7,6 +7,7 @@
 #include <webp/decode.h>
 #include <webp/demux.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -213,6 +214,69 @@ UINT LargestFrame(IWICBitmapDecoder* decoder) {
     return best;
 }
 
+UINT ReadUInt16(IWICMetadataQueryReader* reader, const wchar_t* name) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    UINT number = 0;
+    if (SUCCEEDED(reader->GetMetadataByName(name, &value)) && value.vt == VT_UI2) number = value.uiVal;
+    PropVariantClear(&value);
+    return number;
+}
+
+// The first frame of a GIF may cover only part of the picture. Places it on the
+// full canvas, transparent where the frame does not reach, as browsers do.
+HRESULT PlaceOnGifCanvas(IWICImagingFactory* factory, IWICBitmapDecoder* decoder, IWICBitmapFrameDecode* frame,
+                         Image& image) {
+    ComPtr<IWICMetadataQueryReader> screen;
+    ComPtr<IWICMetadataQueryReader> descriptor;
+    UINT width = 0;
+    UINT height = 0;
+    HRESULT hr = frame->GetSize(&width, &height);
+    if (FAILED(hr)) return hr;
+    if (FAILED(decoder->GetMetadataQueryReader(&screen)) || FAILED(frame->GetMetadataQueryReader(&descriptor))) {
+        return S_OK;
+    }
+    const UINT left = ReadUInt16(descriptor.Get(), L"/imgdesc/Left");
+    const UINT top = ReadUInt16(descriptor.Get(), L"/imgdesc/Top");
+    // Some files announce a canvas smaller than the frame; it grows to hold it.
+    const UINT canvasWidth = std::max(ReadUInt16(screen.Get(), L"/logscrdesc/Width"), left + width);
+    const UINT canvasHeight = std::max(ReadUInt16(screen.Get(), L"/logscrdesc/Height"), top + height);
+    if (canvasWidth == width && canvasHeight == height) return S_OK;
+    if (FAILED(CheckDimensions(canvasWidth, canvasHeight))) return S_OK;  // A nonsense canvas: keep the frame.
+
+    ComPtr<IWICFormatConverter> converter;
+    ComPtr<IWICBitmap> canvas;
+    hr = factory->CreateFormatConverter(&converter);
+    if (SUCCEEDED(hr)) {
+        hr = converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = factory->CreateBitmap(canvasWidth, canvasHeight, GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad,
+                                   &canvas);
+    }
+    if (FAILED(hr)) return hr;
+    {
+        const WICRect all{0, 0, static_cast<INT>(canvasWidth), static_cast<INT>(canvasHeight)};
+        ComPtr<IWICBitmapLock> lock;
+        UINT stride = 0;
+        UINT size = 0;
+        BYTE* pixels = nullptr;
+        hr = canvas->Lock(&all, WICBitmapLockWrite, &lock);
+        if (SUCCEEDED(hr)) hr = lock->GetStride(&stride);
+        if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&size, &pixels);
+        if (SUCCEEDED(hr)) {
+            std::memset(pixels, 0, size);
+            const UINT offset = top * stride + left * 4;
+            hr = converter->CopyPixels(nullptr, stride, size - offset, pixels + offset);
+        }
+    }
+    if (FAILED(hr)) return hr;
+    image.pixels = canvas;
+    image.hasAlpha = true;
+    return S_OK;
+}
+
 HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image) {
     ComPtr<IWICBitmapDecoder> decoder;
     HRESULT hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
@@ -243,7 +307,8 @@ HRESULT DecodeWithWic(IWICImagingFactory* factory, IStream* stream, Image& image
     const WICBitmapTransformOptions transform = OrientationTransform(ReadOrientation(frame.Get()));
     if (transform == WICBitmapTransformRotate0) {
         image.pixels = frame;
-        return S_OK;
+        if (image.container != GUID_ContainerFormatGif) return S_OK;
+        return PlaceOnGifCanvas(factory, decoder.Get(), frame.Get(), image);
     }
     // Encoders pull a few rows at a time and rotated rows are columns of the file,
     // so without a decoded copy the codec would start over again and again.
