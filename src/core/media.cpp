@@ -12,8 +12,10 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -328,6 +330,61 @@ HRESULT CurrentType(const Source& source, DWORD stream, ComPtr<IMFMediaType>& ty
 
 // --- MP4, M4A and MP3 --------------------------------------------------------
 
+// Remembers the first failure of the output file. Media Foundation writes in the
+// background and can lose an error there (a disk that fills up and is freed a
+// moment later), which would leave a hole in a file reported as complete. The
+// file stream is buffered, so any call that may flush it can be the one failing.
+class CheckedStream final
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          Microsoft::WRL::ChainInterfaces<IStream, ISequentialStream>> {
+public:
+    explicit CheckedStream(IStream* stream) : stream_(stream) {}
+    HRESULT failure() const { return failure_.load(); }
+
+    IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override {
+        return Check(stream_->Read(data, size, read));
+    }
+    IFACEMETHODIMP Write(const void* data, ULONG size, ULONG* written) override {
+        ULONG count = 0;
+        const HRESULT hr = stream_->Write(data, size, &count);
+        if (written) *written = count;
+        return Check(SUCCEEDED(hr) && count != size ? STG_E_MEDIUMFULL : hr);
+    }
+    IFACEMETHODIMP Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* position) override {
+        return Check(stream_->Seek(move, origin, position));
+    }
+    IFACEMETHODIMP SetSize(ULARGE_INTEGER size) override { return Check(stream_->SetSize(size)); }
+    IFACEMETHODIMP CopyTo(IStream* target, ULARGE_INTEGER size, ULARGE_INTEGER* read,
+                          ULARGE_INTEGER* written) override {
+        return Check(stream_->CopyTo(target, size, read, written));
+    }
+    IFACEMETHODIMP Commit(DWORD flags) override { return Check(stream_->Commit(flags)); }
+    IFACEMETHODIMP Revert() override { return stream_->Revert(); }
+    IFACEMETHODIMP LockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
+        return stream_->LockRegion(offset, size, type);
+    }
+    IFACEMETHODIMP UnlockRegion(ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type) override {
+        return stream_->UnlockRegion(offset, size, type);
+    }
+    IFACEMETHODIMP Stat(STATSTG* stat, DWORD flags) override { return Check(stream_->Stat(stat, flags)); }
+    // A clone would write past the checks.
+    IFACEMETHODIMP Clone(IStream** clone) override {
+        *clone = nullptr;
+        return E_NOTIMPL;
+    }
+
+private:
+    HRESULT Check(HRESULT hr) {
+        HRESULT none = S_OK;
+        if (FAILED(hr)) failure_.compare_exchange_strong(none, hr);
+        return hr;
+    }
+
+    ComPtr<IStream> stream_;
+    std::atomic<HRESULT> failure_{S_OK};
+};
+
 struct WriterPlan {
     GUID container = GUID_NULL;
     bool video = false;
@@ -431,8 +488,10 @@ void ReportTime(const Source& source, const MediaProgress& progress, LONGLONG ti
 
 HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool hardware,
                   const MediaProgress& progress) {
+    const ComPtr<CheckedStream> checked = Microsoft::WRL::Make<CheckedStream>(output);
+    if (!checked) return E_OUTOFMEMORY;
     ComPtr<IMFSinkWriter> writer;
-    HRESULT hr = CreateWriter(output, plan, hardware, writer);
+    HRESULT hr = CreateWriter(checked.Get(), plan, hardware, writer);
     DWORD videoOut = kNoStream;
     DWORD audioOut = kNoStream;
     if (SUCCEEDED(hr) && plan.video) hr = AddVideoStream(source, writer.Get(), videoOut);
@@ -447,6 +506,7 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
     Clock clock;
     while (!videoDone || !audioDone) {
         if (progress.Canceled()) return kErrorCanceled;
+        if (FAILED(checked->failure())) return checked->failure();
         DWORD stream = 0;
         DWORD flags = 0;
         LONGLONG time = 0;
@@ -470,7 +530,8 @@ HRESULT Transcode(Source& source, const WriterPlan& plan, IStream* output, bool 
         if (FAILED(hr)) return hr;
         ReportTime(source, progress, time);
     }
-    return writer->Finalize();
+    hr = writer->Finalize();
+    return FAILED(checked->failure()) ? checked->failure() : hr;
 }
 
 HRESULT ResetStream(IStream* stream) {

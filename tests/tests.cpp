@@ -17,7 +17,9 @@
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -1152,6 +1154,51 @@ TEST(FrameRateMatchesTheFrames) {
     // Too little to tell.
     CHECK(choose({30, 1}, {}) == 30.0);
     CHECK(choose({30, 1}, {{0, 0, 0}}) == 30.0);
+}
+
+// A memory stream whose nth write fails once, like a disk that is full for a moment.
+class FlakyStream final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IStream> {
+public:
+    explicit FlakyStream(int failingWrite) : failingWrite_(failingWrite) {
+        stream_.Attach(SHCreateMemStream(nullptr, 0));
+    }
+    int writes() const { return writes_; }
+    IFACEMETHODIMP Write(const void* data, ULONG size, ULONG* written) override {
+        if (++writes_ == failingWrite_) return STG_E_MEDIUMFULL;
+        return stream_->Write(data, size, written);
+    }
+    IFACEMETHODIMP Read(void* data, ULONG size, ULONG* read) override { return stream_->Read(data, size, read); }
+    IFACEMETHODIMP Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* position) override {
+        return stream_->Seek(move, origin, position);
+    }
+    IFACEMETHODIMP SetSize(ULARGE_INTEGER size) override { return stream_->SetSize(size); }
+    IFACEMETHODIMP CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP Commit(DWORD) override { return S_OK; }
+    IFACEMETHODIMP Revert() override { return E_NOTIMPL; }
+    IFACEMETHODIMP LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP Stat(STATSTG* stat, DWORD flags) override { return stream_->Stat(stat, flags); }
+    IFACEMETHODIMP Clone(IStream**) override { return E_NOTIMPL; }
+
+private:
+    ComPtr<IStream> stream_;
+    int failingWrite_;
+    std::atomic<int> writes_{0};
+};
+
+TEST(LostWritesAreReported) {
+    TempDir dir;
+    MakeWav(dir / L"tone.wav", 48000, 2, 48000 * 5);
+    const auto healthy = Microsoft::WRL::Make<FlakyStream>(0);
+    CHECK_HR(iris::ConvertMedia(dir / L"tone.wav", Format::M4a, healthy.Get(), {}));
+    const int writes = healthy->writes();
+    CHECK(writes > 0);
+    for (int failing = 1; failing <= writes; failing += std::max(1, writes / 5)) {
+        const auto flaky = Microsoft::WRL::Make<FlakyStream>(failing);
+        CHECK(iris::ConvertMedia(dir / L"tone.wav", Format::M4a, flaky.Get(), {}) == STG_E_MEDIUMFULL ||
+              flaky->writes() < failing);
+    }
 }
 
 TEST(LongVideoToGifFails) {
